@@ -183,6 +183,19 @@
       <p>Agents can’t type into password fields or open local files.</p>
     </header>
   </div>
+
+  <div class="panel watch rv">
+    <figure class="glass">
+      <video muted loop playsinline preload="none" poster="agent.jpg" width="1180" height="800" aria-label="Recording of Crimson while Claude drives it: a purple cursor labelled Claude searches Wikipedia for Sapphire, clicks the outlined link to corundum and scrolls. The address field says Claude is in control and shows a Pause button.">
+        <source src="agent.webm" type="video/webm">
+      </video>
+    </figure>
+    <div class="words">
+      <h3>You see every step.</h3>
+      <p>The cursor carries the agent’s name and says what it is doing. The target is outlined before the click, the page edge glows, and Pause in the address field stops it.</p>
+      <p class="fine">A real recording, in real time: Claude searches Wikipedia, follows a link and scrolls. One agent and one cursor at a time.</p>
+    </div>
+  </div>
 </section>
 
 <section class="sec" id="limits">
@@ -265,6 +278,10 @@ if (document.documentElement.className === 'js') {
   const seen = new IntersectionObserver(all => { for (const e of all) if (e.isIntersecting) { e.target.classList.add('in'); seen.unobserve(e.target) } }, { rootMargin: '0px 0px -8% 0px' })
   for (const e of document.querySelectorAll('.rv')) seen.observe(e)
 }
+// The recording plays only while it is on screen, and not at all for readers who asked for less motion
+const tape = document.querySelector('video')
+if (tape && 'IntersectionObserver' in window && !matchMedia('(prefers-reduced-motion: reduce)').matches)
+  new IntersectionObserver(e => { if (e[0].isIntersecting) tape.play().catch(() => {}); else tape.pause() }, { threshold: 0.35 }).observe(tape)
 for (const b of document.querySelectorAll('.copy')) {
   if (!navigator.clipboard) { b.hidden = true; continue }
   b.addEventListener('click', () => navigator.clipboard.writeText(b.dataset.copy).then(() => {
