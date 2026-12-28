@@ -33,19 +33,29 @@ pub struct Plan {
     wide: bool = false
     /// The window buttons are ours
     own: bool = false
+    /// No bars at all: the window is exactly the page (remote control without a window)
+    bare: bool = false
 }
+
+/// The whole area is the page: no top bar, rail, edge or scroll strip.
+pub fn Plan.page(w: f32, h: f32) -> Plan { Plan { w, h, low: h, rail: 0.0, bare: true } }
+
+/// Width the scroll bar takes on the right of the card.
+pub fn Plan.strip(p: Plan) -> f32 { if p.bare { 0.0 } else { STRIP } }
 
 /// The layout with a narrow rail; `own` says that the window buttons are ours.
 pub fn Plan.of(w: f32, h: f32, low: f32, own: bool) -> Plan { Plan { w, h, low, own } }
 
 /// Widens the rail if a wide one is asked for and the window is wide enough.
 pub fn Plan.widen(p: Plan, want: bool) -> Plan {
+    if p.bare { return p }
     let big = want && p.w >= ROOMY
     Plan { w: p.w, h: p.h, low: p.low, rail: if big { WIDE } else { SLIM }, wide: big, own: p.own }
 }
 
 /// Page card: (left, top, right, bottom), window pixels. The scroll bar is inside STRIP on the right.
 pub fn Plan.card(p: Plan) -> (f32, f32, f32, f32) {
+    if p.bare { return (0.0, 0.0, p.w, p.low) }
     (p.rail, TOP, std.num.max(p.w - EDGE, p.rail + 40.0), std.num.max(p.low - EDGE, TOP + 40.0))
 }
 
@@ -136,6 +146,11 @@ test "plan: card, rail and narrow window" {
     let (hx, hw) = p.field()
     assert hw == 720.0 && hx == 230.0
     assert Plan.of(200.0, 120.0, 120.0, true).card() == (46.0, 44.0, 194.0, 114.0)
+}
+
+test "plan: a bare page has no bars" {
+    let p = Plan.page(800.0, 600.0).widen(true)
+    assert p.card() == (0.0, 0.0, 800.0, 600.0) && p.strip() == 0.0 && Plan.of(800.0, 600.0, 600.0, false).strip() == STRIP
 }
 
 test "plan: buttons and window edge" {

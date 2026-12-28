@@ -5,7 +5,32 @@ pub extern service Libc {
     fn mallopt(param: i32, value: i32) -> i32 = "mallopt";
     fn trim(pad: u64) -> i32 = "malloc_trim";
     fn poll(@ptr mut fds: [u64], n: u64, ms: i32) -> i32 = "poll";
+    fn read(fd: i32, @ptr mut buf: [u8], n: u64) -> i64 = "read";
+    fn write(fd: i32, @ptr buf: [u8], n: u64) -> i64 = "write";
+    fn send(fd: i32, @ptr buf: [u8], n: u64, flags: i32) -> i64 = "send";
+    fn close(fd: i32) -> i32 = "close";
+    fn socket(family: i32, kind: i32, proto: i32) -> i32 = "socket";
+    fn bind(fd: i32, @ptr addr: [u8], n: u32) -> i32 = "bind";
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen";
+    fn accept(fd: i32, addr: u64, len: u64, flags: i32) -> i32 = "accept4";
+    fn name(fd: i32, @ptr mut addr: [u8], @ptr mut len: [u32]) -> i32 = "getsockname";
+    fn option(fd: i32, level: i32, name: i32, @ptr value: [i32], n: u32) -> i32 = "setsockopt";
+    fn control(fd: i32, cmd: i32, arg: i32) -> i32 = "fcntl";
+    fn event(start: u32, flags: i32) -> i32 = "eventfd";
+    fn mode(@ptr path: [u8], mode: u32) -> i32 = "chmod";
+    fn signal(n: i32, how: u64) -> u64 = "signal";
 }
+
+/// Wakes the main loop from a worker thread: adds one to an eventfd.
+pub shareable extern service Wake {
+    fn poke(fd: i32, n: u64) -> i32 = "eventfd_write";
+}
+
+/// One entry for `Libc.poll`: wait for reading, and for writing too if `out`.
+pub fn slot(fd: i32, out: bool) -> u64 { fd.to_u32().to_u64() | (if out { 0x500000000 } else { 0x100000000 }) }
+
+/// What happened on an entry after `Libc.poll`: 1 readable, 4 writable, 8 error, 16 closed.
+pub fn fired(v: u64) -> u64 { v >> 48 }
 
 /// Is there data to read (or a close) on standard input without waiting?
 pub fn input_ready() -> bool needs { Libc } {

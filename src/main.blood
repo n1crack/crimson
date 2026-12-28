@@ -157,16 +157,20 @@ priv struct App {
     /// The old picture kept on screen until the new page is ready (below the top bar)
     held: Vec<u32> = []
     agent: crimson.agent.Agent = crimson.agent.Agent {}
+    /// Remote control for automation clients; off unless asked for at start
+    cdp: crimson.cdp.Server = crimson.cdp.Server {}
     now: u64 = 0
 }
 
-priv fn worker(jobs: std.sync.Channel<crimson.net.Job>, replies: std.sync.Channel<crimson.net.Reply>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, crimson.js.Prep } {
+/// `wake` is an eventfd to poke when an answer is ready (-1: nobody sleeps on it).
+priv fn worker(jobs: std.sync.Channel<crimson.net.Job>, replies: std.sync.Channel<crimson.net.Reply>, wake: i32) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, crimson.js.Prep, crimson.sys.Wake } {
     loop {
         let j = jobs.recv() catch { _ => { return } }
         let module = j.module
         let r = crimson.net.fetch(j)
         crimson.live.prepare(r, module)
         let _ = replies.send(move r)
+        if wake >= 0 { let _ = crimson.sys.Wake.poke(wake, 1) }
     }
 }
 
@@ -235,7 +239,10 @@ priv fn App.jump(mut a: App, id: str) {
 priv fn App.bottom(a: App) -> f32 { a.h.to_f32() - (if a.debug { a.panel.h } else { 0.0 }) }
 
 /// Current layout of the window: rail, top bar, page card.
-priv fn App.plan(a: App) -> crimson.shell.Plan { crimson.shell.Plan.of(a.w.to_f32(), a.h.to_f32(), a.bottom(), a.own).widen(a.prefs.wide) }
+priv fn App.plan(a: App) -> crimson.shell.Plan {
+    if a.cdp.bare { return crimson.shell.Plan.page(a.w.to_f32(), a.h.to_f32()) }
+    crimson.shell.Plan.of(a.w.to_f32(), a.h.to_f32(), a.bottom(), a.own).widen(a.prefs.wide)
+}
 
 /// A window point as a point on the page (accounting for scroll and zoom).
 priv fn App.spot(a: App, x: f32, y: f32) -> (f32, f32) {
@@ -246,7 +253,7 @@ priv fn App.spot(a: App, x: f32, y: f32) -> (f32, f32) {
 /// The width the page is laid out at (CSS pixels).
 priv fn App.view_w(a: App) -> f32 {
     let (x0, _, x1, _) = a.plan().card()
-    (x1 - x0) / a.zoom - crimson.shell.STRIP
+    (x1 - x0) / a.zoom - a.plan().strip()
 }
 
 /// Has the visible images decoded.
@@ -280,13 +287,13 @@ priv fn App.thumb(a: App) -> (f32, f32) {
 
 priv fn App.on_page(a: App, x: f32, y: f32) -> bool {
     let (x0, y0, x1, y1) = a.plan().card()
-    x >= x0 && x < x1 - crimson.shell.STRIP && y > y0 && y < y1
+    x >= x0 && x < x1 - a.plan().strip() && y > y0 && y < y1
 }
 
 /// Is the point on the scroll bar? The ground right of the card counts too: a pointer pushed to the edge holds the bar.
 priv fn App.on_bar(a: App, x: f32, y: f32) -> bool {
     let (_, y0, x1, y1) = a.plan().card()
-    x >= x1 - crimson.shell.STRIP && y >= y0 && y < y1
+    x >= x1 - a.plan().strip() && y >= y0 && y < y1
 }
 
 /// The cursor for where the pointer is: 0 arrow, 1 hand, 2 text.
@@ -370,7 +377,7 @@ priv fn App.accept(mut a: App, move r: crimson.net.Reply, jobs: std.sync.Channel
         let tail = "${r.asked[frag..]}"
         if a.page.live.js != 0 { a.dead.push(a.page.live.js) }
         crimson.film.leave(mut a.page, mut a.reels)
-        a.page = crimson.page.build(r, a.js && (r.url.starts_with("http") || r.url.starts_with("file:")), a.prefs.guard, mut more)
+        a.page = crimson.page.build(r, a.js && (r.url.starts_with("http") || r.url.starts_with("file:") || a.cdp.on), a.prefs.guard, mut more)
         a.page.live.store = a.stores.get_cloned(crimson.net.origin_of(a.page.url)) ?? ""
         if !tail.is_empty() && !a.page.url.contains("#") { a.page.url.push(tail) }
         a.loading = false
@@ -378,6 +385,7 @@ priv fn App.accept(mut a: App, move r: crimson.net.Reply, jobs: std.sync.Channel
         a.started = std.sys.Clock.now()
         a.picked = crimson.dom.NONE
         a.times = crimson.debug.Times {}
+        if a.cdp.on { a.cdp_built(r.error) }
     } else if r.what == .Js {
         crimson.live.arrived(mut a.page, r, mut more)
     } else if r.what == .Video {
@@ -398,19 +406,22 @@ priv fn App.accept(mut a: App, move r: crimson.net.Reply, jobs: std.sync.Channel
 }
 
 /// Gives an event to the page's scripts; true if a script prevented the default behavior.
-priv fn App.tell(mut a: App, op: str, x: str, y: str, jobs: std.sync.Channel<crimson.net.Job>) -> bool needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
-    if a.page.live.js == 0 { return false }
+priv fn App.tell(mut a: App, op: str, x: str, y: str, jobs: std.sync.Channel<crimson.net.Job>) -> bool needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } { a.tell_for(op, x, y, 2000, jobs).prevented }
+
+/// The same with its own time limit (ms), and the whole result.
+priv fn App.tell_for(mut a: App, op: str, x: str, y: str, ms: u32, jobs: std.sync.Channel<crimson.net.Job>) -> crimson.live.Done needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    if a.page.live.js == 0 { return crimson.live.Done {} }
     a.page.live.since = std.sys.Clock.now()
     let more: Vec<crimson.net.Job> = []
     let acts: Vec<crimson.live.Act> = []
-    let r = crimson.live.turn(mut a.page, op, x, y, 2000, mut more, mut acts)
+    let r = crimson.live.turn(mut a.page, op, x, y, ms, mut more, mut acts)
     send_all(jobs, mut more)
     if r.changed {
         a.style_dirty = true
         if op == "mouse" || op == "key" { a.nudged = true }
     }
     a.obey(acts, jobs)
-    r.prevented
+    r
 }
 
 /// An event whose answer isn't awaited: delivered when the script is free, the window doesn't wait.
@@ -639,14 +650,16 @@ priv fn App.update(mut a: App, ua: crimson.css.Sheet, mut f: crimson.font.Fonts,
     let now = std.sys.Clock.now()
     // Don't show an unstyled page before the style sheets arrive (4 s at most)
     if a.page.left_css > 0 && now < a.started + 4_000_000_000 { return }
-    // The answer to a user's click isn't delayed
+    // The answer to a user's click isn't delayed; a remote client reads the layout right after it changes something
     let hurry = a.nudged && a.page.ready
-    if !hurry && a.page.ready && a.page.left_pics > 0 && now < a.last_layout + 200_000_000 { return }
-    // Keep painting while scrolling: the interval between restyles gets longer
-    if a.page.ready && a.page.live.phase >= 3 && now < a.slid_at + 120_000_000 && now < a.last_layout + 500_000_000 { return }
-    // Laying out again at every change while scripts make many in a row
-    if !hurry && a.page.ready && a.page.live.js != 0 && now < a.last_layout + (if a.page.live.phase < 3 { 150_000_000 } else { ((a.times.style + a.times.layout) * 2000000.0).to_u64() }) { return }
-    if a.page.ready && now < a.sized_at + 120_000_000 && now < a.last_layout + ((a.times.style + a.times.layout) * 4000000.0).to_u64() { return }
+    if !a.cdp.on {
+        if !hurry && a.page.ready && a.page.left_pics > 0 && now < a.last_layout + 200_000_000 { return }
+        // Keep painting while scrolling: the interval between restyles gets longer
+        if a.page.ready && a.page.live.phase >= 3 && now < a.slid_at + 120_000_000 && now < a.last_layout + 500_000_000 { return }
+        // Laying out again at every change while scripts make many in a row
+        if !hurry && a.page.ready && a.page.live.js != 0 && now < a.last_layout + (if a.page.live.phase < 3 { 150_000_000 } else { ((a.times.style + a.times.layout) * 2000000.0).to_u64() }) { return }
+        if a.page.ready && now < a.sized_at + 120_000_000 && now < a.last_layout + ((a.times.style + a.times.layout) * 4000000.0).to_u64() { return }
+    }
     if a.style_dirty {
         a.times.script = a.page.live.spent.to_f32() / 1000000.0
         let more: Vec<crimson.net.Job> = []
@@ -1422,6 +1435,10 @@ priv fn App.agent_begin(mut a: App, mut f: crimson.font.Fonts, now: u64, jobs: s
         "read" => {
             let from = crimson.agent.num_arg(args, "from") ?? 0.0
             a.finish(crimson.agent.outline(a.page, std.num.max(from, 0.0).to_u64()), false)
+        }
+        "markdown" => {
+            let from = crimson.agent.num_arg(args, "from") ?? 0.0
+            a.finish(crimson.agent.part(crimson.markdown.of_page(a.page, !crimson.agent.flag_arg(args, "all")), std.num.max(from, 0.0).to_u64()), false)
         }
         "screenshot" => {
             let c = crimson.paint.Canvas.new(a.w, a.h)
@@ -2657,6 +2674,13 @@ priv fn window_loop(mut a: App, jobs: std.sync.Channel<crimson.net.Job>, replies
             busy = true
             a.receive(r, jobs)
         }
+        if a.cdp.on {
+            if a.cdp_serve(ua, mut f, jobs) { busy = true }
+            if a.cdp.quit {
+                a.cdp.close()
+                return 0
+            }
+        }
         if a.quit { return 0 }
         if a.addr == "crimson:start" && !a.editing {
             a.internal(jobs)
@@ -2745,7 +2769,8 @@ priv fn window_loop(mut a: App, jobs: std.sync.Channel<crimson.net.Job>, replies
         idle = if busy { 0 } else { std.num.min(idle + 1, 1000) }
         // If nothing is loading, sleep until an event comes: no processor use when idle
         if !busy && idle > 60 && a.quiet() {
-            let ms: u64 = if writing { 130 } else { 500 }
+            // A remote client isn't kept waiting long (its socket doesn't wake this sleep yet)
+            let ms: u64 = if a.cdp.on { 5 } else if writing { 130 } else { 500 }
             if a.page.live.wake != 0 {
                 let t = std.sys.Clock.now()
                 ms = std.num.min(ms, if a.page.live.wake > t { (a.page.live.wake - t) / 1000000 + 1 } else { 0 })
@@ -2889,6 +2914,14 @@ priv fn shoot(mut a: App, path: str, dump: bool, jobs: std.sync.Channel<crimson.
         if a.addr == "crimson:start" && !a.editing { a.internal(jobs) }
         if !a.calm(ua, mut f, trace, false, std.sys.Clock.now() + 15_000_000_000, jobs, replies) { return 1 }
     }
+    if path.is_empty() {
+        for i in 0..a.reqs.len() { if a.reqs[i].what == .Page && !a.reqs[i].error.is_empty() {
+            std.sys.Stdio.eprintln("${a.page.url}: ${a.reqs[i].error}")
+            return 1
+        } }
+        std.sys.Stdio.write_out(crimson.markdown.of_page(a.page, !std.os.args().contains("--all"))) catch { _ => return 1 }
+        return 0
+    }
     a.now = std.sys.Clock.now()
     let _ = a.animate()
     let t1 = std.sys.Clock.now()
@@ -2949,19 +2982,31 @@ pub fn main() -> u8 {
             crimson.old.Ssl, crimson.old.Fallback,
             http.Client.Decompress(32 * 1024 * 1024),
             http.Client.Cookies(jar),
-            crimson.font.Ft, crimson.x11.X, crimson.js.Engine, crimson.js.Prep, std.Unsafe,
+            crimson.font.Ft, crimson.x11.X, crimson.js.Engine, crimson.js.Prep, crimson.sys.Wake, std.Unsafe,
         } {
             let args = std.os.args()
-            let shot = args.len() >= 2 && args[0] == "--png"
+            // --markdown ADDRESS [--all]: writes the page to standard output as Markdown
+            let text = args.len() >= 2 && args[0] == "--markdown"
+            let shot = text || (args.len() >= 2 && args[0] == "--png")
             let remote = args.contains("--mcp")
-            let hidden = remote && args.contains("--headless")
+            // Chrome's flags: --remote-debugging-port=N (0: any free one) or --remote-debugging-pipe turn remote control on
+            let port: i64 = -1
+            let pipe = false
+            let dir = ""
+            let blind = false
+            for x in args {
+                if x.starts_with("--remote-debugging-port=") { port = crimson.text.parse_u32(x[24..], 70000).to_i64() } else if x == "--remote-debugging-pipe" { pipe = true } else if x.starts_with("--user-data-dir=") { dir = "${x[16..]}" } else if x == "--headless" || x.starts_with("--headless=") { blind = true }
+            }
+            let driven = !shot && (port >= 0 || pipe)
+            let hidden = blind && (remote || driven)
             let first = ""
-            for x in args { if first.is_empty() && !x.starts_with("--") { first = "$x" } }
-            if shot { first = if args.len() > 2 { args[2].clone() } else { "" } }
-            let url = if first.is_empty() { "crimson:start" } else { crimson.net.to_url(first) }
+            // A client puts the start address last, after flags this browser doesn't know
+            for x in args { if (first.is_empty() || driven) && !x.starts_with("--") { first = "$x" } }
+            if shot && !text { first = if args.len() > 2 { args[2].clone() } else { "" } }
+            let url = if first.is_empty() { if driven { "about:blank" } else { "crimson:start" } } else { crimson.net.to_url(first) }
             let a = App {}
             a.icons = crimson.icons.Icons.open(20)
-            if !shot && !remote {
+            if !shot && !remote && !(driven && hidden) {
                 let dir = prefs_dir()
                 if !dir.is_empty() { a.prefs = crimson.look.Prefs.load(std.sys.Fs.read_text("$dir/settings") catch { _ => "" }) }
                 a.zoom = a.prefs.zoom.to_f32() / 100.0
@@ -2978,7 +3023,7 @@ pub fn main() -> u8 {
             a.look = a.prefs.look()
             a.own = (!shot || args.contains("--frame")) && !a.prefs.system
             a.js = a.prefs.js && !args.contains("--nojs")
-            if shot && args.len() > 4 {
+            if shot && !text && args.len() > 4 {
                 a.w = crimson.text.parse_u32(args[3], 1180).to_i32()
                 a.h = crimson.text.parse_u32(args[4], 800).to_i32()
             }
@@ -2987,15 +3032,44 @@ pub fn main() -> u8 {
                 a.agent.visible = !hidden
                 a.agent.setup()
             }
+            if driven {
+                if port > 65535 {
+                    std.sys.Stdio.eprintln("crimson: --remote-debugging-port must be 0..65535")
+                    return 2
+                }
+                a.cdp.bare = hidden
+                a.cdp.files = args.contains("--allow-file-access")
+                a.cdp.discovery = args.contains("--remote-debugging-discovery")
+                if !a.cdp.arm() {
+                    std.sys.Stdio.eprintln("crimson: the system gave no random numbers")
+                    return 3
+                }
+                if port >= 0 {
+                    if !a.cdp.listen(port.to_u32()) {
+                        std.sys.Stdio.eprintln("crimson: could not listen on 127.0.0.1:$port")
+                        return 2
+                    }
+                    a.cdp.note_port(dir)
+                    std.sys.Stdio.eprintln("DevTools listening on ws://127.0.0.1:${a.cdp.port}/devtools/browser/${a.cdp.id}")
+                }
+                if pipe { a.cdp.pipe(std.sys.Clock.now()) }
+                if hidden {
+                    a.w = 800
+                    a.h = 600
+                    a.zoom = 1.0
+                    a.own = false
+                }
+            }
             a.debug = shot && args.contains("--debug")
             if args.contains("--perf") { a.panel.tab = .Speed }
             let jobs = std.sync.Channel.new<crimson.net.Job>(0)
             let replies = std.sync.Channel.new<crimson.net.Reply>(0)
             scope {
                 let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-                for _i in 0..WORKERS { crew.push(fork { worker(jobs, replies) }) }
+                let wake = if a.cdp.bare { a.cdp.wake } else { -1 }
+                for _i in 0..WORKERS { crew.push(fork { worker(jobs, replies, wake) }) }
                 if url == "crimson:start" { if !shot && !remote && !a.prefs.home.is_empty() { a.go(a.prefs.home.clone(), true, jobs) } else { a.addr = url } } else { a.go(url, true, jobs) }
-                code = if shot { shoot(mut a, args[1], args.contains("--dump"), jobs, replies) } else if hidden { headless(mut a, jobs, replies) } else { window_loop(mut a, jobs, replies) }
+                code = if shot { shoot(mut a, if text { "" } else { args[1].clone() }, args.contains("--dump"), jobs, replies) } else if driven && hidden { cdp_loop(mut a, jobs, replies) } else if hidden { headless(mut a, jobs, replies) } else { window_loop(mut a, jobs, replies) }
                 std.sync.Channel.close(jobs)
                 // Requests in progress must not delay closing
                 crew.drain_with { move t => std.tasks.Task.cancel(move t) }
@@ -3005,6 +3079,821 @@ pub fn main() -> u8 {
         }
     }
     code
+}
+
+// ---------------------------------------------------------------- remote control (src/cdp.blood)
+
+/// Index of the tab with this key (tab number + 1).
+priv fn App.cdp_tab(a: App, key: u64) -> Option<u64> {
+    for i in 0..a.tabs.len() { if (if i == a.cur { a.id } else { a.tabs[i].id }) + 1 == key { return .Some(i) } }
+    .None
+}
+
+/// Brings a tab in to work on it; without a window each tab has its own size.
+priv fn App.cdp_enter(mut a: App, i: u64) {
+    a.enter(i)
+    if !a.cdp.bare { return }
+    if a.cdp.target(a.id + 1) is .Some(t) {
+        a.w = a.cdp.targets[t].w
+        a.h = a.cdp.targets[t].h
+    }
+    if a.page.ready && (a.seen.w != a.w || a.seen.h != a.h) { a.style_dirty = true }
+}
+
+/// Tells clients about tabs that appeared or went away.
+priv fn App.cdp_sync(mut a: App) {
+    let keys: Vec<u64> = []
+    for i in 0..a.tabs.len() {
+        let id = if i == a.cur { a.id } else { a.tabs[i].id }
+        if a.cdp.spare is .Some(x) { if x == id { continue } }
+        keys.push(id + 1)
+    }
+    for k in keys { if a.cdp.target(k) is .None { a.cdp.born(k, "") } }
+    let i: u64 = 0
+    while i < a.cdp.targets.len() { if keys.contains(a.cdp.targets[i].key) { i += 1 } else { a.cdp.died(i) } }
+}
+
+/// May a client send a tab to this address?
+priv fn App.cdp_may(a: App, url: str) -> bool {
+    if url.starts_with("http://") || url.starts_with("https://") { return (try std.url.parse(url)).is_ok() }
+    if url.starts_with("file:///") { return a.cdp.files }
+    url.starts_with("data:") || url == "about:blank"
+}
+
+/// Seconds, as clients expect in events.
+priv fn cdp_stamp(ns: u64) -> str {
+    let frac = "${1000000 + (ns / 1000) % 1000000}"
+    "${ns / 1000000000}.${frac[1..]}"
+}
+
+priv fn cdp_net_error(e: str) -> str {
+    let t = crimson.text.lower(e)
+    if t.contains("refused") { "net::ERR_CONNECTION_REFUSED" } else if t.contains("resolve") || t.contains("dns") || t.contains("lookup") { "net::ERR_NAME_NOT_RESOLVED" } else if t.contains("timed out") || t.contains("timeout") { "net::ERR_TIMED_OUT" } else if t.contains("certificate") || t.contains("tls") { "net::ERR_CERT_AUTHORITY_INVALID" } else if t.contains("closed") || t.contains("eof") || t.contains("reset") { "net::ERR_EMPTY_RESPONSE" } else { "net::ERR_FAILED" }
+}
+
+/// The frame of the current tab, as Page.getFrameTree and Page.frameNavigated describe it.
+priv fn App.cdp_frame(a: App, ti: u64) -> str {
+    let full = if a.page.url.is_empty() { "about:blank" } else { a.page.url.clone() }
+    let cut = full.find("#") catch { _ => full.len() }
+    let origin = crimson.net.origin_of(full)
+    let safe = full.starts_with("https://") || full.starts_with("http://localhost") || full.starts_with("http://127.0.0.1") || full.starts_with("file:")
+    let piece = if cut < full.len() { ",\"urlFragment\":${crimson.cdp.quote(full[cut..])}" } else { "" }
+    let from = crimson.cdp.quote(if origin == "null" { "://" } else { origin })
+    let kind = if safe { "Secure" } else { "InsecureScheme" }
+    "{\"id\":\"${a.cdp.targets[ti].id}\",\"loaderId\":\"${a.cdp.loader(a.page.gen)}\",\"url\":${crimson.cdp.quote(full[..cut])}$piece,\"domainAndRegistry\":\"\",\"securityOrigin\":$from,\"mimeType\":\"text/html\",\"adFrameStatus\":{\"adFrameType\":\"none\"},\"secureContextType\":\"$kind\",\"crossOriginIsolatedContextType\":\"NotIsolated\",\"gatedAPIFeatures\":[]}"
+}
+
+/// A new document was built for the current tab: the old one's requests end, the new one gets its contexts and early scripts.
+priv fn App.cdp_built(mut a: App, error: str) {
+    let key = a.id + 1
+    a.cdp_sync()
+    let .Some(ti) = a.cdp.target(key) else { return }
+    a.page.live.on = true
+    a.page.input.doc.live = true
+    for x in std.mem.take(mut a.cdp.targets[ti].asks) { a.cdp.refuse(crimson.cdp.Cmd { client: x.client, id: x.id.clone(), session: x.session.clone() }, -32000, "Execution context was destroyed.") }
+    if a.cdp.targets[ti].main != 0 { a.cdp.targets[ti].old.push(a.cdp.targets[ti].main) }
+    for w in std.mem.take(mut a.cdp.targets[ti].worlds) { a.cdp.targets[ti].old.push(w.id) }
+    let main = a.cdp.next
+    a.cdp.next += 1
+    a.cdp.targets[ti].main = main
+    a.page.live.cdp = main
+    let pre: Vec<crimson.live.Note> = []
+    for b in a.cdp.targets[ti].binds { pre.push(crimson.live.Note { op: "bind", a: b.clone() }) }
+    for k in 0..a.cdp.targets[ti].earlies.len() {
+        let name = a.cdp.targets[ti].earlies[k].world.clone()
+        let id = main
+        if !name.is_empty() {
+            if a.cdp.targets[ti].world(name) is .Some(w) { id = w } else {
+                id = a.cdp.next
+                a.cdp.next += 1
+                a.cdp.targets[ti].worlds.push(crimson.cdp.World { id, name })
+                pre.push(crimson.live.Note { op: "world", a: "$id" })
+            }
+        }
+        pre.push(crimson.live.Note { op: "early", a: "$id", b: a.cdp.targets[ti].earlies[k].source.clone() })
+    }
+    a.page.live.pre = move pre
+    let frame = a.cdp.targets[ti].id.clone()
+    for x in std.mem.take(mut a.cdp.targets[ti].navs) {
+        let q = crimson.cdp.Cmd { client: x.client, id: x.id.clone(), session: x.session.clone() }
+        let fail = if x.n != a.page.gen { ",\"errorText\":\"net::ERR_ABORTED\"" } else if error.is_empty() { "" } else { ",\"errorText\":\"${cdp_net_error(error)}\"" }
+        a.cdp.answer(q, "{\"frameId\":\"$frame\",\"loaderId\":\"${a.cdp.loader(x.n)}\"$fail}")
+    }
+}
+
+/// The context of a named world in the current document, made if it isn't there; 0 if there are too many.
+priv fn App.cdp_world(mut a: App, ti: u64, name: str, jobs: std.sync.Channel<crimson.net.Job>) -> u64 needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    if name.is_empty() { return a.cdp.targets[ti].main }
+    if a.cdp.targets[ti].world(name) is .Some(id) { return id }
+    if a.cdp.targets[ti].worlds.len() >= 60 { return 0 }
+    let id = a.cdp.next
+    a.cdp.next += 1
+    a.cdp.targets[ti].worlds.push(crimson.cdp.World { id, name: name.clone() })
+    let (key, frame) = (a.cdp.targets[ti].key, a.cdp.targets[ti].id.clone())
+    a.cdp.cast(key, 2, "Runtime.executionContextCreated", crimson.cdp.context(id, name, frame, crimson.net.origin_of(a.page.url)))
+    let _ = a.tell_for("world", "$id", "", 2000, jobs)
+    id
+}
+
+/// Before the page is asked about geometry: lays out what changed and hands over the boxes.
+priv fn App.cdp_fresh(mut a: App, ua: crimson.css.Sheet, mut f: crimson.font.Fonts, jobs: std.sync.Channel<crimson.net.Job>) needs { crimson.font.Native, std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    if a.page.ready && a.font_gen != a.page.gen && a.page.font_ids.len() > 0 { a.layout_dirty = true }
+    if a.page.ready && (a.style_dirty || a.layout_dirty) { a.update(ua, mut f, jobs) }
+    if a.page.live.js != 0 && a.page.live.fresh && !a.page.live.boxes.is_empty() { crimson.js.Engine.rects(a.page.live.js, a.page.live.boxes) }
+}
+
+/// Commands the page itself answers (native/inspect.js).
+priv fn cdp_inside(m: str) -> bool {
+    match m {
+        "Runtime.evaluate" | "Runtime.callFunctionOn" | "Runtime.getProperties" | "Runtime.releaseObject" | "Runtime.releaseObjectGroup" | "Runtime.globalLexicalScopeNames" | "DOM.describeNode" | "DOM.getDocument" | "DOM.requestNode" | "DOM.resolveNode" | "DOM.querySelector" | "DOM.querySelectorAll" | "DOM.getOuterHTML" | "DOM.getContentQuads" | "DOM.getBoxModel" | "DOM.scrollIntoViewIfNeeded" | "DOM.focus" | "DOM.getFrameOwner" | "Page.setDocumentContent" => true,
+        _ => false,
+    }
+}
+
+/// Commands that change nothing here and are answered with an empty object.
+priv fn cdp_calm(m: str) -> bool {
+    match m {
+        "Log.enable" | "Log.disable" | "Log.clear" | "Performance.enable" | "Performance.disable" | "Security.enable" | "Security.disable" | "Audits.enable" | "Audits.disable" | "Inspector.enable" | "Inspector.disable" | "CSS.enable" | "CSS.disable" | "DOM.enable" | "DOM.disable" | "Debugger.disable" | "Debugger.setSkipAllPauses" | "Debugger.setAsyncCallStackDepth" | "Profiler.enable" | "Profiler.disable" | "HeapProfiler.enable" | "HeapProfiler.disable" | "HeapProfiler.collectGarbage" | "Overlay.enable" | "Overlay.disable" | "ServiceWorker.enable" | "ServiceWorker.disable" | "Console.enable" | "Console.disable" => true,
+        "Network.setCacheDisabled" | "Network.setBypassServiceWorker" | "Network.clearBrowserCache" | "Fetch.disable" => true,
+        "Runtime.runIfWaitingForDebugger" | "Runtime.discardConsoleEntries" | "Runtime.setCustomObjectFormatterEnabled" => true,
+        "Page.bringToFront" | "Page.setInterceptFileChooserDialog" | "Page.setBypassCSP" | "Page.resetNavigationHistory" | "Page.setFontFamilies" | "Page.setAdBlockingEnabled" | "Page.setWebLifecycleState" | "Page.disable" | "Page.setPrerenderingAllowed" => true,
+        "Emulation.setFocusEmulationEnabled" | "Emulation.setTouchEmulationEnabled" | "Emulation.setEmitTouchEventsForMouse" | "Emulation.setScrollbarsHidden" | "Emulation.setDefaultBackgroundColorOverride" | "Emulation.setAutomationOverride" | "Emulation.setIdleOverride" | "Emulation.clearIdleOverride" => true,
+        "Browser.setDownloadBehavior" | "Browser.setWindowBounds" | "Browser.setContentsSize" | "Browser.resetPermissions" | "Target.setRemoteLocations" | "Target.activateTarget" | "Target.setDiscoverTargetsFilter" => true,
+        _ => false,
+    }
+}
+
+/// Closes a tab for a client. The last one is emptied and kept hidden, so that the browser stays open.
+priv fn App.cdp_close(mut a: App, i: u64) {
+    if i >= a.tabs.len() { return }
+    let real = a.tabs.len() - (if a.cdp.spare is .Some(_) { 1 } else { 0 })
+    if a.tabs.len() > 1 && (real > 1 || a.cdp.spare is .Some(_)) {
+        a.close_tab(i)
+        return
+    }
+    a.enter(i)
+    if a.page.live.js != 0 { a.dead.push(a.page.live.js) }
+    crimson.film.leave(mut a.page, mut a.reels)
+    a.page = crimson.page.Page {}
+    a.back.clear()
+    a.fwd.clear()
+    a.seq += 1
+    a.gen = a.seq
+    a.loading = false
+    a.addr = ""
+    a.dirty = true
+    a.cdp.spare = .Some(a.id)
+}
+
+/// Commands about the browser and its tabs, valid on every session. True if it was one of them.
+priv fn App.cdp_common(mut a: App, q: crimson.cdp.Cmd, si: u64, jobs: std.sync.Channel<crimson.net.Job>) -> bool needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let p = q.params.clone()
+    match q.method {
+        "Browser.getVersion" => a.cdp.answer(q, "{\"protocolVersion\":\"1.3\",\"product\":\"${a.cdp.product()}\",\"revision\":\"crimson-0.1.0\",\"userAgent\":\"${crimson.cdp.agent()}\",\"jsVersion\":\"QuickJS\"}"),
+        "Browser.close" => {
+            a.cdp.answer(q, "{}")
+            a.cdp.quit = true
+        }
+        "Browser.getWindowForTarget" | "Browser.getWindowBounds" => a.cdp.answer(q, "{\"windowId\":1,\"bounds\":{\"left\":0,\"top\":0,\"width\":${a.w},\"height\":${a.h},\"windowState\":\"normal\"}}"),
+        "Target.setDiscoverTargets" => {
+            let on = crimson.cdp.flag(p, "discover", false)
+            a.cdp.sessions[si].discover = on
+            if on { for i in 0..a.cdp.targets.len() {
+                let info = a.cdp.info(i, false)
+                a.cdp.event(q.client, q.session, "Target.targetCreated", "{\"targetInfo\":$info}")
+            } }
+            a.cdp.answer(q, "{}")
+        }
+        "Target.setAutoAttach" => {
+            let on = crimson.cdp.flag(p, "autoAttach", false)
+            a.cdp.sessions[si].auto = on
+            if on && a.cdp.sessions[si].tab == 0 { for i in 0..a.cdp.targets.len() {
+                let key = a.cdp.targets[i].key
+                let have = false
+                for x in a.cdp.sessions { if x.client == q.client && x.tab == key && x.parent == q.session { have = true } }
+                if !have { let _ = a.cdp.attach(q.client, q.session, i) }
+            } }
+            a.cdp.answer(q, "{}")
+        }
+        "Target.getTargets" => {
+            let out = ""
+            for i in 0..a.cdp.targets.len() {
+                if i > 0 { out.push(",") }
+                out.push(a.cdp.info(i, true))
+            }
+            a.cdp.answer(q, "{\"targetInfos\":[$out]}")
+        }
+        "Target.getTargetInfo" => {
+            let id = crimson.cdp.text(p, "targetId")
+            let key = a.cdp.sessions[si].tab
+            let at = if id.is_empty() { a.cdp.target(key) } else { a.cdp.target_by(id) }
+            if at is .Some(i) { a.cdp.answer(q, "{\"targetInfo\":${a.cdp.info(i, true)}}") } else if id.is_empty() { a.cdp.answer(q, "{\"targetInfo\":{\"targetId\":\"${a.cdp.loader(0)}\",\"type\":\"browser\",\"title\":\"\",\"url\":\"\",\"attached\":true,\"canAccessOpener\":false}}") } else { a.cdp.refuse(q, -32602, "No target with given id found") }
+        }
+        "Target.createBrowserContext" => {
+            if a.cdp.contexts.len() >= 200 {
+                a.cdp.refuse(q, -32000, "Too many browser contexts")
+                return true
+            }
+            let id = a.cdp.fresh()
+            a.cdp.contexts.push(id.clone())
+            a.cdp.answer(q, "{\"browserContextId\":\"$id\"}")
+        }
+        "Target.getBrowserContexts" => {
+            let out = ""
+            for c in a.cdp.contexts {
+                if !out.is_empty() { out.push(",") }
+                out.push("\"$c\"")
+            }
+            a.cdp.answer(q, "{\"browserContextIds\":[$out]}")
+        }
+        "Target.disposeBrowserContext" => {
+            let id = crimson.cdp.text(p, "browserContextId")
+            if !a.cdp.contexts.contains(id) {
+                a.cdp.refuse(q, -32602, "Failed to find context with id $id")
+                return true
+            }
+            loop {
+                let found: Option<u64> = .None
+                for t in a.cdp.targets { if t.ctx == id { found = a.cdp_tab(t.key) } }
+                let .Some(i) = found else { break }
+                a.cdp_close(i)
+                a.cdp_sync()
+            }
+            a.cdp.contexts.retain { c => c != id }
+            a.cdp.answer(q, "{}")
+        }
+        "Target.createTarget" => {
+            let url = crimson.cdp.text(p, "url")
+            if url.is_empty() { url = "about:blank" }
+            let ctx = crimson.cdp.text(p, "browserContextId")
+            if ctx == a.cdp.home { ctx = "" }
+            if !ctx.is_empty() && !a.cdp.contexts.contains(ctx) {
+                a.cdp.refuse(q, -32602, "Failed to find browser context with id $ctx")
+                return true
+            }
+            if !a.cdp_may(url) {
+                a.cdp.refuse(q, -32000, "Cannot navigate to invalid URL")
+                return true
+            }
+            if a.tabs.len() >= 60 {
+                a.cdp.refuse(q, -32000, "Too many tabs")
+                return true
+            }
+            let here = a.id
+            let key: u64 = 0
+            if a.cdp.spare is .Some(old) {
+                // The hidden empty tab becomes the new one, under a new number
+                let .Some(i) = a.cdp_tab(old + 1) else { return true }
+                a.enter(i)
+                a.seq += 1
+                a.id = a.seq
+                a.cdp.spare = .None
+                key = a.id + 1
+                a.go(url, false, jobs)
+            } else {
+                a.cdp.birth = ctx.clone()
+                a.open_tab(url, !a.cdp.bare, jobs)
+                let last = a.tabs.len() - 1
+                key = (if last == a.cur { a.id } else { a.tabs[last].id }) + 1
+            }
+            a.cdp.birth = move ctx
+            a.cdp_sync()
+            a.cdp.birth = ""
+            let .Some(t) = a.cdp.target(key) else {
+                a.cdp.refuse(q, -32000, "The tab could not be opened")
+                return true
+            }
+            let (w, h) = (crimson.cdp.number(p, "width", 0.0), crimson.cdp.number(p, "height", 0.0))
+            if w >= 1.0 && h >= 1.0 && w <= 16384.0 && h <= 16384.0 {
+                a.cdp.targets[t].w = w.to_i32()
+                a.cdp.targets[t].h = h.to_i32()
+            }
+            a.cdp.answer(q, "{\"targetId\":\"${a.cdp.targets[t].id}\"}")
+            if a.cdp.bare { if a.cdp_tab(here + 1) is .Some(k) { a.enter(k) } }
+        }
+        "Target.closeTarget" => {
+            let .Some(t) = a.cdp.target_by(crimson.cdp.text(p, "targetId")) else {
+                a.cdp.refuse(q, -32602, "No target with given id found")
+                return true
+            }
+            a.cdp.answer(q, "{\"success\":true}")
+            if a.cdp_tab(a.cdp.targets[t].key) is .Some(i) { a.cdp_close(i) }
+            a.cdp_sync()
+        }
+        "Target.attachToTarget" => {
+            let .Some(t) = a.cdp.target_by(crimson.cdp.text(p, "targetId")) else {
+                a.cdp.refuse(q, -32602, "No target with given id found")
+                return true
+            }
+            let id = a.cdp.attach(q.client, q.session, t)
+            if id.is_empty() { a.cdp.refuse(q, -32000, "Too many sessions") } else { a.cdp.answer(q, "{\"sessionId\":\"$id\"}") }
+        }
+        "Target.attachToBrowserTarget" => {
+            if a.cdp.sessions.len() >= 1000 {
+                a.cdp.refuse(q, -32000, "Too many sessions")
+                return true
+            }
+            let id = a.cdp.fresh()
+            a.cdp.sessions.push(crimson.cdp.Session { id: id.clone(), client: q.client, parent: q.session.clone() })
+            a.cdp.answer(q, "{\"sessionId\":\"$id\"}")
+        }
+        "Target.detachFromTarget" => {
+            let id = crimson.cdp.text(p, "sessionId")
+            if id.is_empty() { id = q.session.clone() }
+            a.cdp.answer(q, "{}")
+            let _ = a.cdp.detach(q.client, id)
+        }
+        _ => {
+            if cdp_calm(q.method) && (q.method.starts_with("Browser.") || q.method.starts_with("Target.")) {
+                a.cdp.answer(q, "{}")
+                return true
+            }
+            return false
+        }
+    }
+    true
+}
+
+/// Sends a command into the current page; the answer comes back as mail.
+priv fn App.cdp_ask(mut a: App, q: crimson.cdp.Cmd, ti: u64, ua: crimson.css.Sheet, mut f: crimson.font.Fonts, jobs: std.sync.Channel<crimson.net.Job>) needs { crimson.font.Native, std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let key = a.cdp.targets[ti].key
+    a.cdp_fresh(ua, mut f, jobs)
+    let n = a.cdp.next
+    a.cdp.next += 1
+    a.cdp.targets[ti].asks.push(crimson.cdp.Ask { n, client: q.client, id: q.id.clone(), session: q.session.clone() })
+    let body = "{\"method\":${crimson.cdp.quote(q.method)},\"params\":${q.params}}"
+    let r = a.tell_for("cdp", "$n", body, 10000, jobs)
+    if !r.failed { return }
+    // The engine gave up: nothing will answer this one
+    let .Some(t) = a.cdp.target(key) else { return }
+    for k in 0..a.cdp.targets[t].asks.len() { if a.cdp.targets[t].asks[k].n == n {
+        let _ = a.cdp.targets[t].asks.remove(k) catch { _ => return }
+        a.cdp.refuse(q, -32000, "The script ran out of time or memory")
+        return
+    } }
+}
+
+/// Paints a part of the current page for a client; base64, or .None if the size is refused.
+priv fn App.cdp_shot(mut a: App, p: str, mut f: crimson.font.Fonts) -> Option<str> needs { crimson.font.Native } {
+    let x: f64 = 0.0
+    let y = a.page.scroll.to_f64()
+    let w = a.view_w().to_f64()
+    let h = a.view_h().to_f64()
+    let scale: f64 = 1.0
+    let clip = crimson.cdp.part(p, "clip")
+    if !clip.is_empty() {
+        x = crimson.cdp.number(clip, "x", 0.0)
+        y = crimson.cdp.number(clip, "y", 0.0)
+        w = crimson.cdp.number(clip, "width", 0.0)
+        h = crimson.cdp.number(clip, "height", 0.0)
+        scale = crimson.cdp.number(clip, "scale", 1.0)
+    }
+    if !(w >= 1.0 && h >= 1.0 && scale >= 0.05 && scale <= 4.0 && x > -100000.0 && y > -100000.0 && x < 10000000.0 && y < 10000000.0) { return .None }
+    let (pw, ph) = (std.f64.ceil(w * scale), std.f64.ceil(h * scale))
+    if pw > 16384.0 || ph > 16384.0 || pw * ph > 40000000.0 { return .None }
+    let c = crimson.paint.Canvas.new(pw.to_i32(), ph.to_i32())
+    c.fill(0, 0, c.w, c.h, a.page_ground())
+    let keep = a.page.scroll
+    a.page.scroll = y.to_f32()
+    a.page.paint(mut c, mut f, 0.0 - x.to_f32() * scale.to_f32(), 0.0, scale.to_f32())
+    a.page.scroll = keep
+    let kind = crimson.cdp.text(p, "format")
+    if kind == "jpeg" {
+        let bytes: Vec<u8> = Vec.with_capacity(c.px.len() * 4)
+        for v in c.px {
+            bytes.push(((v >> 16) & 255).to_u8())
+            bytes.push(((v >> 8) & 255).to_u8())
+            bytes.push((v & 255).to_u8())
+            bytes.push(255)
+        }
+        let quality = std.num.clamp(crimson.cdp.number(p, "quality", 80.0), 1.0, 100.0).to_u32()
+        let out = image.jpeg_encode(image.Image { w: c.w.to_u32(), h: c.h.to_u32(), pixels: move bytes }, quality) catch { _ => return .None }
+        return .Some(std.enc.base64_str(out, .Standard))
+    }
+    let .Some(png) = png_of(c) else { return .None }
+    .Some(std.enc.base64_str(png, .Standard))
+}
+
+/// A command for the current tab.
+priv fn App.cdp_page(mut a: App, q: crimson.cdp.Cmd, si: u64, ua: crimson.css.Sheet, mut f: crimson.font.Fonts, jobs: std.sync.Channel<crimson.net.Job>) needs { crimson.font.Native, std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let key = a.id + 1
+    let .Some(ti) = a.cdp.target(key) else {
+        a.cdp.refuse(q, -32000, "Target closed")
+        return
+    }
+    let p = q.params.clone()
+    let frame = a.cdp.targets[ti].id.clone()
+    let origin = crimson.net.origin_of(a.page.url)
+    // What needs the page's engine waits until the document has one
+    let inside = cdp_inside(q.method) || q.method == "Page.createIsolatedWorld"
+    if inside && a.page.live.js == 0 {
+        if a.cdp.targets[ti].todo.len() >= crimson.cdp.MAX_TODO { a.cdp.refuse(q, -32000, "Too many commands are waiting for the page") } else { a.cdp.targets[ti].todo.push(crimson.cdp.Todo { q: q.again(), body: "" }) }
+        return
+    }
+    if cdp_inside(q.method) {
+        a.cdp_ask(q, ti, ua, mut f, jobs)
+        return
+    }
+    match q.method {
+        "Page.enable" => {
+            a.cdp.sessions[si].page = true
+            a.cdp.answer(q, "{}")
+        }
+        "Page.setLifecycleEventsEnabled" => {
+            let on = crimson.cdp.flag(p, "enabled", false)
+            a.cdp.sessions[si].life = on
+            a.cdp.answer(q, "{}")
+            // What the document already reached is told again
+            if on && a.cdp.targets[ti].doc != 0 {
+                let (loader, at, phase) = (a.cdp.loader(a.page.gen), cdp_stamp(std.sys.Clock.now()), a.cdp.targets[ti].phase)
+                for name in ["commit", "DOMContentLoaded", "load", "networkAlmostIdle", "networkIdle"] {
+                    if (name == "DOMContentLoaded" && phase < 3) || (name != "commit" && name != "DOMContentLoaded" && phase < 4) { continue }
+                    a.cdp.event(q.client, q.session, "Page.lifecycleEvent", "{\"frameId\":\"$frame\",\"loaderId\":\"$loader\",\"name\":\"$name\",\"timestamp\":$at}")
+                }
+            }
+        }
+        "Network.enable" => {
+            a.cdp.sessions[si].network = true
+            a.cdp.answer(q, "{}")
+        }
+        "Network.disable" => {
+            a.cdp.sessions[si].network = false
+            a.cdp.answer(q, "{}")
+        }
+        "Runtime.enable" => {
+            a.cdp.sessions[si].runtime = true
+            if a.cdp.targets[ti].main != 0 && a.cdp.targets[ti].doc == a.page.gen {
+                a.cdp.event(q.client, q.session, "Runtime.executionContextCreated", crimson.cdp.context(a.cdp.targets[ti].main, "", frame, origin))
+                for k in 0..a.cdp.targets[ti].worlds.len() {
+                    let (id, name) = (a.cdp.targets[ti].worlds[k].id, a.cdp.targets[ti].worlds[k].name.clone())
+                    a.cdp.event(q.client, q.session, "Runtime.executionContextCreated", crimson.cdp.context(id, name, frame, origin))
+                }
+            }
+            a.cdp.answer(q, "{}")
+        }
+        "Runtime.disable" => {
+            a.cdp.sessions[si].runtime = false
+            a.cdp.answer(q, "{}")
+        }
+        "Runtime.addBinding" => {
+            let name = crimson.cdp.text(p, "name")
+            if name.is_empty() || name.len() > 200 || a.cdp.targets[ti].binds.len() >= 200 {
+                a.cdp.refuse(q, -32602, "Invalid binding name")
+                return
+            }
+            if !a.cdp.targets[ti].binds.contains(name) { a.cdp.targets[ti].binds.push(name.clone()) }
+            a.cdp.answer(q, "{}")
+            if a.page.live.js != 0 { let _ = a.tell_for("bind", name, "", 2000, jobs) } else if a.page.live.cdp != 0 { a.page.live.pre.push(crimson.live.Note { op: "bind", a: name }) }
+        }
+        "Runtime.removeBinding" => {
+            let name = crimson.cdp.text(p, "name")
+            a.cdp.targets[ti].binds.retain { b => b != name }
+            a.cdp.answer(q, "{}")
+        }
+        "Debugger.enable" => a.cdp.answer(q, "{\"debuggerId\":\"${a.cdp.loader(1)}\"}"),
+        "Page.getFrameTree" => a.cdp.answer(q, "{\"frameTree\":{\"frame\":${a.cdp_frame(ti)}}}"),
+        "Page.navigate" => {
+            let url = crimson.cdp.text(p, "url")
+            if !a.cdp_may(url) {
+                a.cdp.refuse(q, -32000, "Cannot navigate to invalid URL")
+                return
+            }
+            let before = a.gen
+            a.go(url, true, jobs)
+            if a.gen == before { a.cdp.answer(q, "{\"frameId\":\"$frame\"}") } else { a.cdp.targets[ti].navs.push(crimson.cdp.Ask { n: a.gen, client: q.client, id: q.id.clone(), session: q.session.clone() }) }
+        }
+        "Page.reload" => {
+            a.cdp.answer(q, "{}")
+            if a.page.url.is_empty() { a.go("about:blank", false, jobs) } else { a.reload(jobs) }
+        }
+        "Page.stopLoading" => {
+            a.stop()
+            a.cdp.answer(q, "{}")
+        }
+        "Page.getNavigationHistory" => {
+            let out = ""
+            let n: u64 = 0
+            for e in a.back {
+                n += 1
+                out.push("{\"id\":$n,\"url\":${crimson.cdp.quote(e.0)},\"userTypedURL\":${crimson.cdp.quote(e.0)},\"title\":\"\",\"transitionType\":\"typed\"},")
+            }
+            let here = if a.page.url.is_empty() { "about:blank" } else { a.page.url.clone() }
+            n += 1
+            out.push("{\"id\":$n,\"url\":${crimson.cdp.quote(here)},\"userTypedURL\":${crimson.cdp.quote(here)},\"title\":${crimson.cdp.quote(a.page.input.doc.title)},\"transitionType\":\"typed\"}")
+            for k in 0..a.fwd.len() {
+                let u = a.fwd[a.fwd.len() - 1 - k].0.clone()
+                n += 1
+                out.push(",{\"id\":$n,\"url\":${crimson.cdp.quote(u)},\"userTypedURL\":${crimson.cdp.quote(u)},\"title\":\"\",\"transitionType\":\"typed\"}")
+            }
+            a.cdp.answer(q, "{\"currentIndex\":${a.back.len()},\"entries\":[$out]}")
+        }
+        "Page.navigateToHistoryEntry" => {
+            let want = crimson.cdp.number(p, "entryId", 0.0)
+            let cur = a.back.len()
+            if want < 1.0 || want > (cur + 1 + a.fwd.len()).to_f64() {
+                a.cdp.refuse(q, -32000, "No entry with passed id")
+                return
+            }
+            let to = want.to_u64() - 1
+            a.cdp.answer(q, "{}")
+            if to == cur { return }
+            let back = to < cur
+            let here = (a.page.url.clone(), a.page.scroll)
+            for _k in 0..(if back { cur - to } else { to - cur }) {
+                let got = if back { (try a.back.pop()).ok() } else { (try a.fwd.pop()).ok() }
+                let .Some(e) = got else { break }
+                if back { a.fwd.push(here) } else { a.back.push(here) }
+                here = e
+            }
+            a.want_scroll = here.1
+            a.go(here.0, false, jobs)
+        }
+        "Page.addScriptToEvaluateOnNewDocument" => {
+            let source = crimson.cdp.text(p, "source")
+            let world = crimson.cdp.text(p, "worldName")
+            if a.cdp.targets[ti].earlies.len() >= 200 || world.len() > 200 {
+                a.cdp.refuse(q, -32000, "Too many scripts")
+                return
+            }
+            let id = a.cdp.next
+            a.cdp.next += 1
+            a.cdp.targets[ti].earlies.push(crimson.cdp.Early { id, source: source.clone(), world: world.clone() })
+            a.cdp.answer(q, "{\"identifier\":\"$id\"}")
+            if crimson.cdp.flag(p, "runImmediately", false) && a.page.live.js != 0 {
+                let ctx = a.cdp_world(ti, world, jobs)
+                if ctx != 0 { let _ = a.tell_for("early", "$ctx", source, 4000, jobs) }
+            }
+        }
+        "Page.removeScriptToEvaluateOnNewDocument" => {
+            let id = std.num.parse_u64(crimson.cdp.text(p, "identifier")) catch { _ => 0 }
+            a.cdp.targets[ti].earlies.retain { e => e.id != id }
+            a.cdp.answer(q, "{}")
+        }
+        "Page.createIsolatedWorld" => {
+            let id = a.cdp_world(ti, crimson.cdp.text(p, "worldName"), jobs)
+            if id == 0 { a.cdp.refuse(q, -32000, "Too many worlds") } else { a.cdp.answer(q, "{\"executionContextId\":$id}") }
+        }
+        "Page.getLayoutMetrics" => {
+            let (w, h, y) = (a.view_w(), a.view_h(), a.page.scroll)
+            let view = "{\"pageX\":0,\"pageY\":$y,\"clientWidth\":$w,\"clientHeight\":$h}"
+            let sight = "{\"offsetX\":0,\"offsetY\":0,\"pageX\":0,\"pageY\":$y,\"clientWidth\":$w,\"clientHeight\":$h,\"scale\":1,\"zoom\":1}"
+            let size = "{\"x\":0,\"y\":0,\"width\":$w,\"height\":${std.num.max(a.page.out.height, h)}}"
+            a.cdp.answer(q, "{\"layoutViewport\":$view,\"visualViewport\":$sight,\"contentSize\":$size,\"cssLayoutViewport\":$view,\"cssVisualViewport\":$sight,\"cssContentSize\":$size}")
+        }
+        "Page.captureScreenshot" => {
+            a.cdp_fresh(ua, mut f, jobs)
+            if a.cdp_shot(p, mut f) is .Some(data) { a.cdp.answer(q, "{\"data\":\"$data\"}") } else { a.cdp.refuse(q, -32000, "Unable to capture screenshot") }
+        }
+        "Page.handleJavaScriptDialog" => {
+            a.cdp.answer(q, "{}")
+            a.cdp.cast(key, 1, "Page.javascriptDialogClosed", "{\"result\":${crimson.cdp.flag(p, "accept", false)},\"userInput\":\"\"}")
+        }
+        "Page.close" => {
+            a.cdp.answer(q, "{}")
+            let i = a.cur
+            a.cdp_close(i)
+            a.cdp_sync()
+        }
+        "Emulation.setDeviceMetricsOverride" => {
+            let (w, h) = (crimson.cdp.number(p, "width", 0.0), crimson.cdp.number(p, "height", 0.0))
+            if a.cdp.bare && w >= 1.0 && h >= 1.0 && w <= 16384.0 && h <= 16384.0 {
+                a.cdp.targets[ti].w = w.to_i32()
+                a.cdp.targets[ti].h = h.to_i32()
+                a.w = w.to_i32()
+                a.h = h.to_i32()
+                a.style_dirty = true
+            }
+            a.cdp.answer(q, "{}")
+        }
+        "Emulation.clearDeviceMetricsOverride" => a.cdp.answer(q, "{}"),
+        "Emulation.setEmulatedMedia" => {
+            // Only what the page already is can be asked for: the screen, a light scheme, no special needs
+            let fine = crimson.cdp.text(p, "media") == "" || crimson.cdp.text(p, "media") == "screen"
+            for x in crimson.cdp.items(p, "features") {
+                let v = crimson.cdp.text(x, "value")
+                let usual = match crimson.cdp.text(x, "name") { "prefers-color-scheme" => "light", "prefers-reduced-motion" | "prefers-contrast" => "no-preference", "forced-colors" => "none", _ => "" }
+                if !v.is_empty() && v != usual { fine = false }
+            }
+            if fine { a.cdp.answer(q, "{}") } else { a.cdp.refuse(q, -32000, "This media emulation isn't supported yet") }
+        }
+        _ => if cdp_calm(q.method) { a.cdp.answer(q, "{}") } else { a.cdp.refuse(q, -32601, "'${q.method}' wasn't found") },
+    }
+}
+
+/// Hands the page's answers and events to the clients of the current tab. The text comes from the page: it is checked, and never decides where it goes.
+priv fn App.cdp_mail(mut a: App) {
+    if a.page.live.mail.is_empty() { return }
+    let key = a.id + 1
+    let mail = std.mem.take(mut a.page.live.mail)
+    let .Some(ti) = a.cdp.target(key) else { return }
+    for m in mail {
+        if m.kind == "X" {
+            let n = std.num.parse_u64(m.a) catch { _ => continue }
+            // Only a request that is outstanding on this very page can be answered
+            for k in 0..a.cdp.targets[ti].asks.len() { if a.cdp.targets[ti].asks[k].n == n {
+                let x = a.cdp.targets[ti].asks.remove(k) catch { _ => break }
+                a.cdp.settle(x, m.b == "1", m.c)
+                break
+            } }
+        } else if m.kind == "XE" {
+            let name = match m.a { "Runtime.consoleAPICalled" => "Runtime.consoleAPICalled", "Runtime.exceptionThrown" => "Runtime.exceptionThrown", "Runtime.bindingCalled" => "Runtime.bindingCalled", _ => "" }
+            if !name.is_empty() && crimson.cdp.whole(m.b) { a.cdp.cast(key, 2, name, m.b) }
+        } else if m.kind == "XD" {
+            let kind = match m.a { "confirm" => "confirm", "prompt" => "prompt", "beforeunload" => "beforeunload", _ => "alert" }
+            a.cdp.cast(key, 1, "Page.javascriptDialogOpening", "{\"url\":${crimson.cdp.quote(a.page.url)},\"message\":${crimson.cdp.quote(m.b)},\"type\":\"$kind\",\"hasBrowserHandler\":false,\"defaultPrompt\":${crimson.cdp.quote(m.c)}}")
+        }
+    }
+}
+
+/// Tells the clients of the current tab what changed: navigation, the new document, how far it loaded, what the page said.
+priv fn App.cdp_watch(mut a: App, ua: crimson.css.Sheet, mut f: crimson.font.Fonts, jobs: std.sync.Channel<crimson.net.Job>) needs { crimson.font.Native, std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let key = a.id + 1
+    let .Some(ti) = a.cdp.target(key) else { return }
+    let frame = a.cdp.targets[ti].id.clone()
+    let at = cdp_stamp(std.sys.Clock.now())
+    let loader = a.cdp.loader(a.page.gen)
+    let origin = crimson.net.origin_of(a.page.url)
+    if a.loading && a.gen != a.cdp.targets[ti].gen {
+        a.cdp.targets[ti].gen = a.gen
+        a.cdp.targets[ti].loading = true
+        a.cdp.cast(key, 1, "Page.frameStartedLoading", "{\"frameId\":\"$frame\"}")
+    }
+    if a.page.gen != a.cdp.targets[ti].doc {
+        if !a.cdp.targets[ti].loading { a.cdp.cast(key, 1, "Page.frameStartedLoading", "{\"frameId\":\"$frame\"}") }
+        a.cdp.targets[ti].loading = true
+        if !a.loading { a.cdp.targets[ti].gen = a.gen }
+        a.cdp.targets[ti].doc = a.page.gen
+        a.cdp.targets[ti].phase = 0
+        a.cdp.targets[ti].url = a.page.url.clone()
+        a.cdp.targets[ti].title = a.page.input.doc.title.clone()
+        a.page.live.rewritten = false
+        for id in std.mem.take(mut a.cdp.targets[ti].old) { a.cdp.cast(key, 2, "Runtime.executionContextDestroyed", "{\"executionContextId\":$id,\"executionContextUniqueId\":\"$id.$frame\"}") }
+        a.cdp.cast(key, 2, "Runtime.executionContextsCleared", "{}")
+        a.cdp.cast(key, 1, "Page.frameNavigated", "{\"frame\":${a.cdp_frame(ti)},\"type\":\"Navigation\"}")
+        a.cdp.cast(key, 3, "Page.lifecycleEvent", "{\"frameId\":\"$frame\",\"loaderId\":\"$loader\",\"name\":\"init\",\"timestamp\":$at}")
+        a.cdp.cast(key, 3, "Page.lifecycleEvent", "{\"frameId\":\"$frame\",\"loaderId\":\"$loader\",\"name\":\"commit\",\"timestamp\":$at}")
+        if a.cdp.targets[ti].main != 0 { a.cdp.cast(key, 2, "Runtime.executionContextCreated", crimson.cdp.context(a.cdp.targets[ti].main, "", frame, origin)) }
+        for k in 0..a.cdp.targets[ti].worlds.len() {
+            let (id, name) = (a.cdp.targets[ti].worlds[k].id, a.cdp.targets[ti].worlds[k].name.clone())
+            a.cdp.cast(key, 2, "Runtime.executionContextCreated", crimson.cdp.context(id, name, frame, origin))
+        }
+        a.cdp.renamed(ti)
+    }
+    if a.page.url != a.cdp.targets[ti].url {
+        a.cdp.targets[ti].url = a.page.url.clone()
+        a.cdp.cast(key, 1, "Page.navigatedWithinDocument", "{\"frameId\":\"$frame\",\"url\":${crimson.cdp.quote(a.page.url)},\"navigationType\":\"fragment\"}")
+        a.cdp.renamed(ti)
+    }
+    if a.page.input.doc.title != a.cdp.targets[ti].title {
+        a.cdp.targets[ti].title = a.page.input.doc.title.clone()
+        a.cdp.renamed(ti)
+    }
+    // What the page said comes before the news that it loaded: clients wait for both in this order
+    let rewritten = std.mem.replace(mut a.page.live.rewritten, false)
+    a.cdp_mail()
+    if rewritten {
+        // The document was written anew: clients wait for it to load again
+        a.cdp.targets[ti].phase = 0
+        a.cdp.cast(key, 3, "Page.lifecycleEvent", "{\"frameId\":\"$frame\",\"loaderId\":\"$loader\",\"name\":\"init\",\"timestamp\":$at}")
+    }
+    let phase: u8 = if a.page.ready && !a.page.live.on { 4 } else { a.page.live.phase }
+    if a.cdp.targets[ti].doc != 0 {
+        if phase >= 3 && a.cdp.targets[ti].phase < 3 {
+            a.cdp.targets[ti].phase = 3
+            a.cdp.cast(key, 1, "Page.domContentEventFired", "{\"timestamp\":$at}")
+            a.cdp.cast(key, 3, "Page.lifecycleEvent", "{\"frameId\":\"$frame\",\"loaderId\":\"$loader\",\"name\":\"DOMContentLoaded\",\"timestamp\":$at}")
+        }
+        if phase >= 4 && a.cdp.targets[ti].phase < 4 {
+            a.cdp.targets[ti].phase = 4
+            a.cdp.cast(key, 1, "Page.loadEventFired", "{\"timestamp\":$at}")
+            a.cdp.cast(key, 3, "Page.lifecycleEvent", "{\"frameId\":\"$frame\",\"loaderId\":\"$loader\",\"name\":\"load\",\"timestamp\":$at}")
+            if a.cdp.targets[ti].loading && !a.loading {
+                a.cdp.targets[ti].loading = false
+                a.cdp.cast(key, 1, "Page.frameStoppedLoading", "{\"frameId\":\"$frame\"}")
+            }
+            a.cdp.cast(key, 3, "Page.lifecycleEvent", "{\"frameId\":\"$frame\",\"loaderId\":\"$loader\",\"name\":\"networkAlmostIdle\",\"timestamp\":$at}")
+            a.cdp.cast(key, 3, "Page.lifecycleEvent", "{\"frameId\":\"$frame\",\"loaderId\":\"$loader\",\"name\":\"networkIdle\",\"timestamp\":$at}")
+        }
+    }
+    a.cdp_mail()
+    if a.cdp.targets[ti].todo.is_empty() { return }
+    if a.page.ready && !a.page.live.on {
+        // No engine could be started for this document
+        for x in std.mem.take(mut a.cdp.targets[ti].todo) { a.cdp.refuse(x.q, -32000, "The page has no script engine") }
+        return
+    }
+    if a.page.live.js == 0 { return }
+    let list = std.mem.take(mut a.cdp.targets[ti].todo)
+    let moved = false
+    for x in list {
+        if moved || a.id + 1 != key {
+            // A command switched tabs: the rest wait for this tab's next turn
+            moved = true
+            if a.cdp.target(key) is .Some(t) { a.cdp.targets[t].todo.push(crimson.cdp.Todo { q: x.q.again(), body: "" }) }
+            continue
+        }
+        let .Some(si) = a.cdp.session(x.q.client, x.q.session) else { continue }
+        a.cdp_page(x.q, si, ua, mut f, jobs)
+    }
+    if !moved { a.cdp_mail() }
+}
+
+/// Handles the commands that arrived.
+priv fn App.cdp_run(mut a: App, ua: crimson.css.Sheet, mut f: crimson.font.Fonts, jobs: std.sync.Channel<crimson.net.Job>) -> bool needs { crimson.font.Native, std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let list = std.mem.take(mut a.cdp.inbox)
+    let any = !list.is_empty()
+    for q in list {
+        let .Some(si) = a.cdp.session(q.client, q.session) else {
+            a.cdp.refuse(q, -32001, "Session with given id not found.")
+            continue
+        }
+        if a.cdp_common(q, si, jobs) { continue }
+        let key = a.cdp.sessions[si].tab
+        let at: Option<u64> = if key == 0 { .None } else { a.cdp_tab(key) }
+        let .Some(i) = at else {
+            if key == 0 { a.cdp.refuse(q, -32601, "'${q.method}' wasn't found") } else { a.cdp.refuse(q, -32000, "Target closed") }
+            continue
+        }
+        if q.method == "Page.bringToFront" && !a.cdp.bare {
+            a.select(i)
+            a.cdp.answer(q, "{}")
+            continue
+        }
+        let here = a.id
+        a.cdp_enter(i)
+        a.cdp_page(q, si, ua, mut f, jobs)
+        if !a.cdp.bare { if a.cdp_tab(here + 1) is .Some(k) { a.enter(k) } }
+    }
+    any
+}
+
+/// With a window: serves the clients between two frames. True if there was something to do.
+priv fn App.cdp_serve(mut a: App, ua: crimson.css.Sheet, mut f: crimson.font.Fonts, jobs: std.sync.Channel<crimson.net.Job>) -> bool needs { crimson.font.Native, crimson.sys.Libc, std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    a.cdp.pump(0, std.sys.Clock.now())
+    a.cdp_sync()
+    let any = a.cdp_run(ua, mut f, jobs)
+    let here = a.id
+    let i: u64 = 0
+    while i < a.tabs.len() {
+        a.enter(i)
+        a.cdp_watch(ua, mut f, jobs)
+        i += 1
+    }
+    if a.cdp_tab(here + 1) is .Some(k) { a.enter(k) }
+    a.cdp_sync()
+    a.cdp.flush()
+    any
+}
+
+/// Remote control without a window: sleeps until a client or the network has something, then gives every tab a turn.
+priv fn cdp_loop(mut a: App, jobs: std.sync.Channel<crimson.net.Job>, replies: std.sync.Channel<crimson.net.Reply>) -> u8 needs { crimson.font.Native, crimson.sys.Libc, std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let f = crimson.font.Fonts.open()
+    let ua = crimson.style.ua_sheet()
+    a.still = true
+    let wait: i32 = 0
+    loop {
+        a.cdp.pump(wait, std.sys.Clock.now())
+        while replies.try_recv() is .Ok(r) { a.receive(r, jobs) }
+        a.cdp_sync()
+        let busy = a.cdp_run(ua, mut f, jobs)
+        let wake: u64 = 0
+        let calm = true
+        let i: u64 = 0
+        while i < a.tabs.len() {
+            a.cdp_enter(i)
+            // The hidden empty tab has nothing to do
+            let idle = if a.cdp.spare is .Some(x) { x == a.id } else { false }
+            if idle {
+                i += 1
+                continue
+            }
+            a.now = std.sys.Clock.now()
+            a.update(ua, mut f, jobs)
+            if a.script(jobs) { busy = true }
+            let _ = a.glide(jobs)
+            if a.dirty {
+                a.dirty = false
+                a.stream(jobs)
+            }
+            a.cdp_watch(ua, mut f, jobs)
+            if ((a.style_dirty || a.layout_dirty) && a.page.left_css == 0) || !a.page.live.queue.is_empty() || !a.page.live.mail.is_empty() { busy = true }
+            if a.loading || !a.settled() { calm = false }
+            if a.page.live.wake != 0 && (wake == 0 || a.page.live.wake < wake) { wake = a.page.live.wake }
+            i += 1
+        }
+        while replies.try_recv() is .Ok(r) {
+            busy = true
+            a.receive(r, jobs)
+        }
+        a.cdp_sync()
+        a.cdp.flush()
+        if a.quit || a.cdp.quit {
+            a.cdp.close()
+            return 0
+        }
+        let now = std.sys.Clock.now()
+        wait = if busy || !a.cdp.inbox.is_empty() { 0 } else if wake != 0 && wake <= now { 0 } else if wake != 0 { std.num.min((wake - now) / 1000000 + 1, if calm { 1000 } else { 20 }).to_i32() } else if calm { 1000 } else { 20 }
+    }
 }
 
 test "parts of an address" {

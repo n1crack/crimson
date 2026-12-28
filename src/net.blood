@@ -16,7 +16,7 @@ pub struct Reply { gen: u64, what: What, key: u32, url: str, asked: str = "", ki
 /// Turns the text of the address bar into a URL; searches if it isn't an address.
 pub fn to_url(raw: str) -> str from {} {
     let s = raw.trim()
-    if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("crimson:") || s.starts_with("source:") { return "$s" }
+    if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("crimson:") || s.starts_with("source:") || s.starts_with("about:") || s.starts_with("data:") { return "$s" }
     if s.starts_with("/") { return "file://$s" }
     if s.starts_with("file:") { return "$s" }
     let host = s[..(s.find("/") catch { _ => s.len() })]
@@ -70,6 +70,8 @@ priv fn load(j: Job) -> Reply needs { http.Client, std.sys.Fs } {
             r.kind = d.0.clone()
             r.body = d.1.clone()
         }
+    } else if j.url.starts_with("about:") {
+        r.kind = "text/html"
     } else if j.url.starts_with("file://") {
         r.body = std.sys.Fs.read(j.url[7..]) catch { _ => {
             r.error = "Could not read the file"

@@ -1,0 +1,1085 @@
+/// Remote control for automation clients (Chrome DevTools Protocol): the socket, clients, sessions and targets.
+/// What a command does to a page is in main.blood (App.cdp_*); what runs inside the page is in native/inspect.js.
+///
+/// Off unless `--remote-debugging-port=N` or `--remote-debugging-pipe` is given. The port listens on 127.0.0.1 only
+/// and a WebSocket is accepted only on /devtools/browser/ID, where ID is 128 random bits: whoever knows it drives
+/// the browser. A request with an Origin header (a web page) or a Host that isn't this machine is refused.
+///
+/// Calls into the page (crimson.live.turn: op, a, b):
+///   cdpon  main context id, ""            turns inspection on, right after init
+///   world  context id, ""                 makes an isolated world
+///   bind   name, context id or ""         defines window[name](string)
+///   early  context id, source             runs a script added for new documents
+///   cdp    request number, {method,params} a command answered by the page
+/// Records out of the page (crimson.live.Mail): X answer, XE event, XD dialog. They are untrusted text.
+namespace crimson.cdp
+
+const MAX_CLIENTS: u64 = 16
+/// Largest request head of the first HTTP request
+const MAX_HEAD: u64 = 8192
+/// Largest message a client may send
+pub const MAX_MSG: u64 = 67108864
+/// What one client may leave unread before it is dropped
+const MAX_OUT: u64 = 268435456
+/// Commands waiting to be handled; reading stops above this
+const MAX_INBOX: u64 = 4096
+const MAX_SESSIONS: u64 = 1024
+/// Commands waiting for a page's engine
+pub const MAX_TODO: u64 = 4096
+/// How long a connection may take to say what it wants (ns)
+const HELLO: u64 = 10_000_000_000
+const AGENT: str = "Mozilla/5.0 (X11; Linux x86_64) Crimson/0.1"
+
+/// A command from a client. `id` is the number as the client wrote it.
+pub struct Cmd { client: u64, id: str = "", method: str = "", params: str = "{}", session: str = "" }
+
+pub fn Cmd.again(q: Cmd) -> Cmd { Cmd { client: q.client, id: q.id.clone(), method: q.method.clone(), params: q.params.clone(), session: q.session.clone() } }
+
+pub struct Client {
+    /// Never used again for another connection
+    serial: u64 = 0
+    fd: i32 = -1
+    /// Where answers go: the same socket, or the second pipe
+    out: i32 = -1
+    pipe: bool = false
+    /// The WebSocket handshake is done
+    ws: bool = false
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// Fragments of a message whose last frame hasn't come
+    part: std.bytes.Bytes = std.bytes.Bytes.new()
+    open: bool = false
+    /// Close once everything is sent
+    closing: bool = false
+    gone: bool = false
+    since: u64 = 0
+}
+
+/// `tab` is the tab's number + 1; 0 is the browser itself. `parent` is the session that attached this one.
+pub struct Session { id: str = "", client: u64 = 0, tab: u64 = 0, parent: str = "", page: bool = false, runtime: bool = false, life: bool = false, network: bool = false, auto: bool = false, discover: bool = false }
+
+/// A command sent into the page and not answered yet
+pub struct Ask { n: u64, client: u64, id: str, session: str }
+
+/// A command that waits for the page's engine
+pub struct Todo { q: Cmd, body: str }
+
+/// A script to run in every new document
+pub struct Early { id: u64, source: str, world: str = "" }
+
+pub struct World { id: u64, name: str }
+
+pub struct Target {
+    /// Tab number + 1
+    key: u64 = 0
+    id: str = ""
+    /// Browser context; "" is the default one
+    ctx: str = ""
+    /// Viewport without a window
+    w: i32 = 800
+    h: i32 = 600
+    url: str = ""
+    title: str = ""
+    /// The navigation and the document last told to clients, and how far its loading was told (0, 3 ready, 4 loaded)
+    gen: u64 = 0
+    doc: u64 = 0
+    phase: u8 = 0
+    loading: bool = false
+    /// Contexts of the current document, and those of the one before until clients are told
+    main: u64 = 0
+    worlds: Vec<World> = []
+    old: Vec<u64> = []
+    earlies: Vec<Early> = []
+    binds: Vec<str> = []
+    asks: Vec<Ask> = []
+    todo: Vec<Todo> = []
+    /// Page.navigate calls waiting for their document; `n` is the navigation
+    navs: Vec<Ask> = []
+}
+
+pub struct Server {
+    on: bool = false
+    /// No window: every tab is a bare page
+    bare: bool = false
+    /// file: addresses may be opened
+    files: bool = false
+    discovery: bool = false
+    listener: i32 = -1
+    /// eventfd the network workers poke; -1 none
+    wake: i32 = -1
+    port: u32 = 0
+    /// The secret in the address
+    id: str = ""
+    /// Default browser context
+    home: str = ""
+    salt: Vec<u8> = []
+    count: u64 = 0
+    serial: u64 = 0
+    clients: Vec<Client> = []
+    sessions: Vec<Session> = []
+    targets: Vec<Target> = []
+    contexts: Vec<str> = []
+    inbox: Vec<Cmd> = []
+    scratch: Vec<u8> = []
+    /// Numbers for execution contexts, requests into pages and early scripts
+    next: u64 = 1
+    /// Context for the next new tab
+    birth: str = ""
+    /// A tab kept so that the browser can stay open with no page; hidden from clients
+    spare: Option<u64> = .None
+    /// The pipe closed or Browser.close was called
+    quit: bool = false
+}
+
+// ---------------------------------------------------------------- text
+
+/// A JSON string literal.
+pub fn quote(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut b, s)
+    b.to_str() catch { _ => "\"\"" }
+}
+
+priv fn hex(v: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.len() * 2)
+    for x in v { b.push_hex(x.to_u64(), 2, .Upper) }
+    b.to_str() catch { _ => "" }
+}
+
+/// Is it one whole JSON object and nothing else? Text from a page goes to a client only if so.
+pub fn whole(json: str) -> bool {
+    if !json.starts_with("{") { return false }
+    let c = std.json.Cursor.new(json)
+    c.skip_value() catch { _ => return false }
+    c.at_end()
+}
+
+/// A text parameter; "" if missing or not text.
+pub fn text(params: str, key: str) -> str {
+    let c = std.json.Cursor.new(params)
+    c.str_or(key, "") catch { _ => "" }
+}
+
+pub fn number(params: str, key: str, or: f64) -> f64 {
+    let c = std.json.Cursor.new(params)
+    let v = c.f64_or(key, or) catch { _ => or }
+    if v == v && v > -1.0e15 && v < 1.0e15 { v } else { or }
+}
+
+pub fn flag(params: str, key: str, or: bool) -> bool {
+    let c = std.json.Cursor.new(params)
+    c.bool_or(key, or) catch { _ => or }
+}
+
+/// A parameter as it was written; "" if missing.
+pub fn part(params: str, key: str) -> str {
+    let c = std.json.Cursor.new(params)
+    let got = c.opt_field(key) catch { _ => return "" }
+    let .Some(x) = got else { return "" }
+    let raw = x.raw() catch { _ => return "" }
+    std.text.from_utf8_slice(raw) catch { _ => "" }
+}
+
+pub fn has(params: str, key: str) -> bool { !part(params, key).is_empty() }
+
+/// The elements of a list parameter as they were written (at most 200); empty if missing or not a list.
+pub fn items(params: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = std.json.Cursor.new(params)
+    let got = c.opt_field(key) catch { _ => return out }
+    let .Some(list) = got else { return out }
+    for i in 0..200 {
+        let x = list.index(i) catch { _ => break }
+        let raw = x.raw() catch { _ => break }
+        out.push(std.text.from_utf8_slice(raw) catch { _ => break })
+    }
+    out
+}
+
+/// What a message is: a command, or the reason it can't be one.
+pub enum Parsed { Good { q: Cmd }, Bad { id: str, code: i64, why: str } }
+
+priv fn fields(line: str) -> (str, str, str, str, bool) fails { std.json.Bad, std.Malformed } {
+    let c = std.json.Cursor.new(line)
+    let id = ""
+    let method = ""
+    let params = "{}"
+    let session = ""
+    let fine = true
+    if c.opt_field("id")? is .Some(x) { id = std.text.from_utf8_slice(x.raw()?)? }
+    if c.opt_field("method")? is .Some(x) { method = x.as_str() catch { _ => "" } }
+    if c.opt_field("params")? is .Some(x) { params = std.text.from_utf8_slice(x.raw()?)? }
+    if c.opt_field("sessionId")? is .Some(x) { session = x.as_str() catch { _ => {
+        fine = false
+        ""
+    } } }
+    (id, method, params, session, fine)
+}
+
+priv fn integer(s: str) -> bool {
+    if s.is_empty() || s.len() > 16 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= '0' && c <= '9') && !(i == 0 && c == '-' && s.len() > 1) { return false }
+    }
+    true
+}
+
+pub fn parse(client: u64, line: str) -> Parsed {
+    if !line.trim().starts_with("{") { return .Bad { id: "", code: -32700, why: "JSON: a message must be an object" } }
+    let (id, method, params, session, fine) = fields(line) catch { _ => return .Bad { id: "", code: -32700, why: "JSON: could not be parsed" } }
+    if !integer(id) { return .Bad { id: "", code: -32600, why: "Message must have integer 'id' property" } }
+    if method.is_empty() || method.len() > 200 { return .Bad { id, code: -32600, why: "Message must have string 'method' property" } }
+    if !params.starts_with("{") { return .Bad { id, code: -32600, why: "Message may have object 'params' property" } }
+    if !fine || session.len() > 100 { return .Bad { id, code: -32600, why: "Message may have string 'sessionId' property" } }
+    .Good { q: Cmd { client, id, method, params, session } }
+}
+
+// ---------------------------------------------------------------- first request
+
+pub struct Head { method: str = "", path: str = "", host: str = "", origin: bool = false, upgrade: bool = false, key: str = "" }
+
+priv fn head(raw: str) -> Option<Head> {
+    let lines = raw.split("\r\n")
+    if lines.is_empty() { return .None }
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") { return .None }
+    let h = Head { method: "${first[0]}", path: "${first[1]}" }
+    let hosts: u32 = 0
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let c = line.find(":") catch { _ => return .None }
+        let k = crimson.text.lower(line[..c])
+        let v = line[c + 1..].trim()
+        if k == "host" {
+            h.host = "$v"
+            hosts += 1
+        } else if k == "origin" { h.origin = true } else if k == "upgrade" { h.upgrade = crimson.text.lower(v) == "websocket" } else if k == "sec-websocket-key" { h.key = "$v" }
+    }
+    if hosts != 1 { return .None }
+    .Some(h)
+}
+
+priv fn digits(s: str) -> bool {
+    if s.is_empty() || s.len() > 5 { return false }
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    true
+}
+
+/// Is the Host this machine by a name that can't be pointed elsewhere? (A site can make its own name resolve to 127.0.0.1.)
+priv fn local(host: str) -> bool {
+    let h = crimson.text.lower(host)
+    for name in ["127.0.0.1", "localhost", "[::1]"] {
+        if h == name { return true }
+        if h.starts_with("$name:") { return digits(h[name.len() + 1..]) }
+    }
+    false
+}
+
+priv fn http(status: str, kind: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+/// The answer to a connection's first request: (bytes to send, it becomes a WebSocket).
+pub fn Server.hello(s: Server, raw: str) -> (str, bool) {
+    let .Some(h) = head(raw) else { return (http("400 Bad Request", "text/plain", "Bad request"), false) }
+    // A web page can't be stopped from connecting to this port, but its browser always says where it comes from
+    if h.origin { return (http("403 Forbidden", "text/plain", "Requests with an Origin are refused"), false) }
+    if !local(h.host) { return (http("403 Forbidden", "text/plain", "Host must be 127.0.0.1"), false) }
+    if h.method != "GET" { return (http("405 Method Not Allowed", "text/plain", "GET only"), false) }
+    if h.upgrade {
+        let want = "/devtools/browser/${s.id}"
+        let accept = http.websocket_accept_key(h.key)
+        if s.id.len() != 32 || !std.crypto.ct_eq(h.path, want) || accept.is_empty() { return (http("404 Not Found", "text/plain", "Not found"), false) }
+        return ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n", true)
+    }
+    // The answers below hold the secret: only when asked for at start
+    if !s.discovery { return (http("404 Not Found", "text/plain", "Not found"), false) }
+    let path = if h.path.ends_with("/") { "${h.path[..h.path.len() - 1]}" } else { h.path.clone() }
+    if path == "/json/version" {
+        return (http("200 OK", "application/json; charset=UTF-8", "{\"Browser\":\"${s.product()}\",\"Protocol-Version\":\"1.3\",\"User-Agent\":\"$AGENT\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:${s.port}/devtools/browser/${s.id}\"}"), false)
+    }
+    if path == "/json" || path == "/json/list" {
+        let out = "["
+        for t in s.targets {
+            if out.len() > 1 { out.push(",") }
+            out.push("{\"id\":\"${t.id}\",\"type\":\"page\",\"title\":${quote(t.title)},\"url\":${quote(t.shown())}}")
+        }
+        out.push("]")
+        return (http("200 OK", "application/json; charset=UTF-8", out), false)
+    }
+    (http("404 Not Found", "text/plain", "Not found"), false)
+}
+
+/// Clients look at the name to pick what they send; the real name is in the user agent.
+pub fn Server.product(s: Server) -> str { if s.bare { "HeadlessChrome/131.0.0.0" } else { "Chrome/131.0.0.0" } }
+
+pub fn agent() -> str { AGENT }
+
+// ---------------------------------------------------------------- clients
+
+/// Takes a new connection; false if there is no room.
+pub fn Server.join(mut s: Server, fd: i32, out: i32, pipe: bool, now: u64) -> bool {
+    if s.clients.len() >= MAX_CLIENTS { return false }
+    s.serial += 1
+    s.clients.push(Client { serial: s.serial, fd, out, pipe, since: now })
+    if pipe { s.sessions.push(Session { client: s.serial }) }
+    true
+}
+
+priv fn Server.client(s: Server, serial: u64) -> Option<u64> {
+    for i in 0..s.clients.len() { if s.clients[i].serial == serial { return .Some(i) } }
+    .None
+}
+
+/// Queues a message for a client. One that doesn't read is dropped when its queue is full.
+pub fn Server.put(mut s: Server, serial: u64, msg: str) {
+    let .Some(i) = s.client(serial) else { return }
+    if s.clients[i].gone || s.clients[i].closing { return }
+    if s.clients[i].tx.len() - s.clients[i].sent + msg.len() > MAX_OUT {
+        s.clients[i].gone = true
+        return
+    }
+    if s.clients[i].pipe {
+        s.clients[i].tx.push_str(msg)
+        s.clients[i].tx.push_byte(0)
+    } else { http.ws_encode_frame_into(mut s.clients[i].tx, true, 1, msg, .None) }
+}
+
+priv fn tail(session: str) -> str { if session.is_empty() { "}" } else { ",\"sessionId\":${quote(session)}}" } }
+
+pub fn Server.answer(mut s: Server, q: Cmd, result: str) { s.put(q.client, "{\"id\":${q.id},\"result\":$result${tail(q.session)}") }
+
+pub fn Server.refuse(mut s: Server, q: Cmd, code: i64, why: str) { s.put(q.client, "{\"id\":${q.id},\"error\":{\"code\":$code,\"message\":${quote(why)}}${tail(q.session)}") }
+
+/// An answer the page wrote: passed on only if it is a whole object.
+pub fn Server.settle(mut s: Server, a: Ask, good: bool, json: str) {
+    let q = Cmd { client: a.client, id: a.id.clone(), session: a.session.clone() }
+    if !whole(json) {
+        s.refuse(q, -32000, "The page gave a broken answer")
+        return
+    }
+    if good { s.answer(q, json) } else { s.put(q.client, "{\"id\":${q.id},\"error\":$json${tail(q.session)}") }
+}
+
+/// An event for one session.
+pub fn Server.event(mut s: Server, client: u64, session: str, method: str, params: str) { s.put(client, "{\"method\":\"$method\",\"params\":$params${tail(session)}") }
+
+/// An event for every session on a tab that turned the domain on: 0 any, 1 Page, 2 Runtime, 3 lifecycle, 4 Network.
+pub fn Server.cast(mut s: Server, key: u64, domain: u8, method: str, params: str) {
+    for i in 0..s.sessions.len() {
+        let x = s.sessions[i]
+        if x.tab != key { continue }
+        let on = match domain { 1 => x.page, 2 => x.runtime, 3 => x.page && x.life, 4 => x.network, _ => true }
+        if !on { continue }
+        let (c, id) = (x.client, x.id.clone())
+        s.event(c, id, method, params)
+    }
+}
+
+/// The session a command names; .None if this client has no such session.
+pub fn Server.session(s: Server, client: u64, id: str) -> Option<u64> {
+    for i in 0..s.sessions.len() { if s.sessions[i].client == client && s.sessions[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// An identifier nobody else has: 32 hex digits.
+pub fn Server.fresh(mut s: Server) -> str {
+    s.count += 1
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(s.salt)
+    b.push_u64_le(s.count)
+    let h = std.crypto.sha1(b.view_of())
+    hex(h[0..16])
+}
+
+/// The loader id of a navigation.
+pub fn Server.loader(s: Server, gen: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(s.salt)
+    b.push_str("loader")
+    b.push_u64_le(gen)
+    let h = std.crypto.sha1(b.view_of())
+    hex(h[0..16])
+}
+
+// ---------------------------------------------------------------- targets
+
+pub fn Server.target(s: Server, key: u64) -> Option<u64> {
+    for i in 0..s.targets.len() { if s.targets[i].key == key { return .Some(i) } }
+    .None
+}
+
+pub fn Server.target_by(s: Server, id: str) -> Option<u64> {
+    for i in 0..s.targets.len() { if s.targets[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The address clients see: an empty tab is about:blank.
+pub fn Target.shown(t: Target) -> str { if t.url.is_empty() { "about:blank" } else { t.url.clone() } }
+
+pub fn Server.info(s: Server, i: u64, attached: bool) -> str {
+    let t = s.targets[i]
+    let ctx = if t.ctx.is_empty() { s.home.clone() } else { t.ctx.clone() }
+    "{\"targetId\":\"${t.id}\",\"type\":\"page\",\"title\":${quote(t.title)},\"url\":${quote(t.shown())},\"attached\":$attached,\"canAccessOpener\":false,\"browserContextId\":\"$ctx\"}"
+}
+
+priv fn Server.attached(s: Server, key: u64) -> bool {
+    for x in s.sessions { if x.tab == key { return true } }
+    false
+}
+
+/// Opens a session on a tab for a client and tells the session that asked; "" if there are too many.
+pub fn Server.attach(mut s: Server, client: u64, parent: str, i: u64) -> str {
+    if s.sessions.len() >= MAX_SESSIONS { return "" }
+    let id = s.fresh()
+    let key = s.targets[i].key
+    s.sessions.push(Session { id: id.clone(), client, tab: key, parent: parent.clone() })
+    let info = s.info(i, true)
+    s.event(client, parent, "Target.attachedToTarget", "{\"sessionId\":\"$id\",\"targetInfo\":$info,\"waitingForDebugger\":false}")
+    id
+}
+
+/// Ends a session; false if this client has no such session.
+pub fn Server.detach(mut s: Server, client: u64, id: str) -> bool {
+    let .Some(i) = s.session(client, id) else { return false }
+    if id.is_empty() { return false }
+    let x = s.sessions.remove(i) catch { _ => return false }
+    let tid = if s.target(x.tab) is .Some(t) { s.targets[t].id.clone() } else { "" }
+    s.event(client, x.parent, "Target.detachedFromTarget", "{\"sessionId\":\"${x.id}\",\"targetId\":\"$tid\"}")
+    true
+}
+
+/// A new tab appeared: tells those who watch and attaches those who asked for it.
+pub fn Server.born(mut s: Server, key: u64, url: str) {
+    let id = s.fresh()
+    let ctx = std.mem.replace(mut s.birth, "")
+    s.targets.push(Target { key, id, ctx, url: url.clone() })
+    let i = s.targets.len() - 1
+    let info = s.info(i, false)
+    let n = s.sessions.len()
+    for k in 0..n {
+        let x = s.sessions[k]
+        if x.tab != 0 { continue }
+        let (c, sid, auto) = (x.client, x.id.clone(), x.auto)
+        if x.discover { s.event(c, sid, "Target.targetCreated", "{\"targetInfo\":$info}") }
+        if auto { let _ = s.attach(c, sid, i) }
+    }
+}
+
+/// A tab is gone: its sessions end.
+pub fn Server.died(mut s: Server, i: u64) {
+    let t = s.targets.remove(i) catch { _ => return }
+    let k: u64 = 0
+    while k < s.sessions.len() {
+        if s.sessions[k].tab != t.key {
+            k += 1
+            continue
+        }
+        let x = s.sessions.remove(k) catch { _ => return }
+        s.event(x.client, x.parent, "Target.detachedFromTarget", "{\"sessionId\":\"${x.id}\",\"targetId\":\"${t.id}\"}")
+    }
+    for k in 0..s.sessions.len() {
+        let x = s.sessions[k]
+        if x.tab != 0 || !x.discover { continue }
+        let (c, sid) = (x.client, x.id.clone())
+        s.event(c, sid, "Target.targetDestroyed", "{\"targetId\":\"${t.id}\"}")
+    }
+}
+
+/// The address or title of a tab changed.
+pub fn Server.renamed(mut s: Server, i: u64) {
+    let info = s.info(i, s.attached(s.targets[i].key))
+    for k in 0..s.sessions.len() {
+        let x = s.sessions[k]
+        if x.tab != 0 || !x.discover { continue }
+        let (c, sid) = (x.client, x.id.clone())
+        s.event(c, sid, "Target.targetInfoChanged", "{\"targetInfo\":$info}")
+    }
+}
+
+/// The context a command names in the current document of a tab; the main one if it names none.
+pub fn Target.world(t: Target, name: str) -> Option<u64> {
+    for w in t.worlds { if w.name == name { return .Some(w.id) } }
+    .None
+}
+
+pub fn context(id: u64, name: str, frame: str, origin: str) -> str {
+    let kind = if name.is_empty() { "default" } else { "isolated" }
+    "{\"context\":{\"id\":$id,\"origin\":${quote(origin)},\"name\":${quote(name)},\"uniqueId\":\"$id.$frame\",\"auxData\":{\"isDefault\":${name.is_empty()},\"type\":\"$kind\",\"frameId\":\"$frame\"}}}"
+}
+
+// ---------------------------------------------------------------- bytes in
+
+priv fn Server.shut(mut s: Server, i: u64, code: u16) {
+    if s.clients[i].ws {
+        let why: Vec<u8> = [(code >> 8).to_u8(), (code & 255).to_u8()]
+        http.ws_encode_frame_into(mut s.clients[i].tx, true, 8, why, .None)
+    }
+    s.clients[i].closing = true
+    s.clients[i].rx.clear()
+}
+
+priv fn Server.message(mut s: Server, i: u64, body: [u8]) {
+    let serial = s.clients[i].serial
+    let line = std.text.from_utf8_slice(body) catch { _ => {
+        s.shut(i, 1007)
+        return
+    } }
+    match parse(serial, line) {
+        .Good { q } => s.inbox.push(q),
+        .Bad { id, code, why } => s.put(serial, if id.is_empty() { "{\"error\":{\"code\":$code,\"message\":${quote(why)}}}" } else { "{\"id\":$id,\"error\":{\"code\":$code,\"message\":${quote(why)}}}" }),
+    }
+}
+
+/// Reads what it can of a client's bytes: the first request, then messages. Stops while the inbox is full.
+pub fn Server.digest(mut s: Server, i: u64) {
+    if s.clients[i].gone || s.clients[i].closing { return }
+    if s.clients[i].pipe {
+        loop {
+            if s.inbox.len() >= MAX_INBOX { return }
+            let v = s.clients[i].rx.view_of()
+            let end: u64 = v.len()
+            for k in 0..v.len() { if v[k] == 0 {
+                end = k
+                break
+            } }
+            if end == s.clients[i].rx.len() {
+                if end > MAX_MSG { s.clients[i].gone = true }
+                return
+            }
+            let body: Vec<u8> = s.clients[i].rx.view_range(0, end).to_vec()
+            s.clients[i].rx.consume(end + 1)
+            s.message(i, body)
+        }
+    }
+    if !s.clients[i].ws {
+        let v = s.clients[i].rx.view_of()
+        let end: u64 = 0
+        let k: u64 = 3
+        while k < v.len() && end == 0 {
+            if v[k] == '\n' && v[k - 1] == '\r' && v[k - 2] == '\n' && v[k - 3] == '\r' { end = k + 1 }
+            k += 1
+        }
+        if end == 0 || end > MAX_HEAD {
+            if v.len() > MAX_HEAD {
+                s.clients[i].tx.push_str(http("431 Request Header Fields Too Large", "text/plain", "Too large"))
+                s.shut(i, 0)
+            }
+            return
+        }
+        let raw = std.text.from_utf8_slice(s.clients[i].rx.view_range(0, end - 4)) catch { _ => "" }
+        let (out, up) = s.hello(raw)
+        s.clients[i].tx.push_str(out)
+        s.clients[i].rx.consume(end)
+        if !up {
+            s.shut(i, 0)
+            return
+        }
+        s.clients[i].ws = true
+        s.sessions.push(Session { client: s.clients[i].serial })
+    }
+    loop {
+        if s.inbox.len() >= MAX_INBOX || s.clients[i].closing { return }
+        match http.ws_decode_frame(s.clients[i].rx.view_of(), MAX_MSG) {
+            .Incomplete => return,
+            .TooLarge { .. } => {
+                s.shut(i, 1009)
+                return
+            }
+            .Malformed => {
+                s.shut(i, 1002)
+                return
+            }
+            .Frame { frame, consumed } => {
+                s.clients[i].rx.consume(consumed)
+                // A client must mask what it sends
+                if !frame.masked {
+                    s.shut(i, 1002)
+                    return
+                }
+                match frame.opcode {
+                    8 => {
+                        s.shut(i, 1000)
+                        return
+                    }
+                    9 => http.ws_encode_frame_into(mut s.clients[i].tx, true, 10, frame.payload, .None),
+                    10 => {}
+                    _ => {
+                        // A continuation needs a start, and a start must not interrupt a message
+                        if (frame.opcode == 0) != s.clients[i].open || s.clients[i].part.len() + frame.payload.len() > MAX_MSG {
+                            s.shut(i, 1002)
+                            return
+                        }
+                        if frame.fin && frame.opcode != 0 { s.message(i, frame.payload) } else {
+                            s.clients[i].part.push_bytes(frame.payload)
+                            s.clients[i].open = !frame.fin
+                            if frame.fin {
+                                let whole = std.bytes.Bytes.into_vec(std.mem.replace(mut s.clients[i].part, std.bytes.Bytes.new()))
+                                s.message(i, whole)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Gives bytes read from a client.
+pub fn Server.feed(mut s: Server, i: u64, bytes: [u8]) {
+    if s.clients[i].gone || s.clients[i].closing { return }
+    s.clients[i].rx.push_bytes(bytes)
+    s.digest(i)
+}
+
+/// Forgets clients that are gone, with their sessions.
+priv fn Server.sweep(mut s: Server) needs { crimson.sys.Libc } {
+    let i: u64 = 0
+    while i < s.clients.len() {
+        let c = s.clients[i]
+        if c.closing && c.sent >= c.tx.len() { s.clients[i].gone = true }
+        if !s.clients[i].gone {
+            i += 1
+            continue
+        }
+        let serial = s.clients[i].serial
+        if s.clients[i].pipe { s.quit = true } else { let _ = crimson.sys.Libc.close(s.clients[i].fd) }
+        let _ = s.clients.remove(i) catch { _ => return }
+        s.sessions.retain { x => x.client != serial }
+        s.inbox.retain { q => q.client != serial }
+        for t in mut s.targets {
+            t.asks.retain { a => a.client != serial }
+            t.navs.retain { a => a.client != serial }
+            t.todo.retain { a => a.q.client != serial }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the socket
+
+/// Starts listening on 127.0.0.1 (port 0: any free one) and makes the secret. False if it couldn't.
+pub fn Server.listen(mut s: Server, port: u32) -> bool needs { crimson.sys.Libc } {
+    // SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+    let fd = crimson.sys.Libc.socket(2, 1 | 0x800 | 0x80000, 0)
+    if fd < 0 { return false }
+    let yes: Vec<i32> = [1]
+    let _ = crimson.sys.Libc.option(fd, 1, 2, yes, 4)
+    // sockaddr_in: AF_INET, port, 127.0.0.1. There is no way to name another address.
+    let addr: Vec<u8> = [2, 0, (port >> 8).to_u8(), (port & 255).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    if crimson.sys.Libc.bind(fd, addr, 16) != 0 || crimson.sys.Libc.listen(fd, 16) != 0 {
+        let _ = crimson.sys.Libc.close(fd)
+        return false
+    }
+    let got: Vec<u8> = Vec.filled(16, 0)
+    let len: Vec<u32> = [16]
+    if crimson.sys.Libc.name(fd, mut got, mut len) != 0 {
+        let _ = crimson.sys.Libc.close(fd)
+        return false
+    }
+    s.port = (got[2].to_u32() << 8) | got[3].to_u32()
+    s.listener = fd
+    true
+}
+
+/// Makes the identifiers; false if the system gave no random bytes.
+pub fn Server.arm(mut s: Server) -> bool needs { std.sys.Random, crimson.sys.Libc } {
+    let secret = std.sys.Random.bytes(16) catch { _ => return false }
+    let salt = std.sys.Random.bytes(16) catch { _ => return false }
+    if secret.len() != 16 || salt.len() != 16 { return false }
+    s.id = hex(secret)
+    s.salt = move salt
+    s.home = s.fresh()
+    s.scratch = Vec.filled(65536, 0)
+    // A client that goes away must not end the browser with SIGPIPE
+    let _ = crimson.sys.Libc.signal(13, 1)
+    // EFD_NONBLOCK | EFD_CLOEXEC
+    s.wake = crimson.sys.Libc.event(0, 0x800 | 0x80000)
+    s.on = true
+    true
+}
+
+/// The pipe a launcher gave: reads on 3, writes on 4.
+pub fn Server.pipe(mut s: Server, now: u64) needs { crimson.sys.Libc } {
+    // F_SETFL, O_NONBLOCK
+    let _ = crimson.sys.Libc.control(3, 4, 0x800)
+    let _ = crimson.sys.Libc.control(4, 4, 0x801)
+    let _ = s.join(3, 4, true, now)
+}
+
+/// Sleeps until a client, a connection or a network worker has something (at most `ms`; -1 for ever), then reads.
+pub fn Server.pump(mut s: Server, ms: i32, now: u64) needs { crimson.sys.Libc } {
+    s.sweep()
+    for i in 0..s.clients.len() { s.digest(i) }
+    let room = s.inbox.len() < MAX_INBOX
+    let q: Vec<u64> = []
+    if s.wake >= 0 { q.push(crimson.sys.slot(s.wake, false)) }
+    if s.listener >= 0 { q.push(crimson.sys.slot(s.listener, false)) }
+    let base = q.len()
+    for c in s.clients {
+        let more = c.sent < c.tx.len()
+        // POLLIN only while there is room; errors and hang-ups are always reported
+        let v = c.fd.to_u32().to_u64() | (if room && !c.closing { 0x100000000 } else { 0 })
+        if c.out != c.fd {
+            q.push(v)
+            q.push(c.out.to_u32().to_u64() | (if more { 0x400000000 } else { 0 }))
+        } else { q.push(if more { v | 0x400000000 } else { v }) }
+    }
+    let wait = if !s.inbox.is_empty() { 0 } else { ms }
+    let count = q.len()
+    if crimson.sys.Libc.poll(mut q, count, wait) <= 0 {
+        s.late(now)
+        return
+    }
+    let at: u64 = 0
+    if s.wake >= 0 {
+        if crimson.sys.fired(q[at]) != 0 {
+            let scratch = std.mem.take(mut s.scratch)
+            let _ = crimson.sys.Libc.read(s.wake, mut scratch, 8)
+            s.scratch = move scratch
+        }
+        at += 1
+    }
+    if s.listener >= 0 {
+        if crimson.sys.fired(q[at]) != 0 { for _k in 0..16 {
+            // SOCK_NONBLOCK | SOCK_CLOEXEC
+            let fd = crimson.sys.Libc.accept(s.listener, 0, 0, 0x800 | 0x80000)
+            if fd < 0 { break }
+            if !s.join(fd, fd, false, now) { let _ = crimson.sys.Libc.close(fd) }
+        } }
+        at += 1
+    }
+    let k = base
+    let n = s.clients.len()
+    for i in 0..n {
+        if k >= q.len() { break }
+        let got = crimson.sys.fired(q[k])
+        k += 1
+        if s.clients[i].out != s.clients[i].fd {
+            if k < q.len() && (crimson.sys.fired(q[k]) & 0x18) != 0 { s.clients[i].gone = true }
+            k += 1
+        }
+        if got & 1 != 0 { s.read(i) }
+        if got & 0x18 != 0 && got & 1 == 0 { s.clients[i].gone = true }
+    }
+    s.late(now)
+}
+
+/// Connections that never said what they want don't keep a place.
+priv fn Server.late(mut s: Server, now: u64) {
+    for c in mut s.clients { if !c.ws && !c.pipe && now > c.since + HELLO { c.gone = true } }
+}
+
+priv fn Server.read(mut s: Server, i: u64) needs { crimson.sys.Libc } {
+    let scratch = std.mem.take(mut s.scratch)
+    let size = scratch.len()
+    for _k in 0..64 {
+        let n = crimson.sys.Libc.read(s.clients[i].fd, mut scratch, size)
+        if n == 0 { s.clients[i].gone = true }
+        if n <= 0 { break }
+        s.feed(i, scratch.view_of()[0..n.to_u64()])
+        if n.to_u64() < size || s.inbox.len() >= MAX_INBOX { break }
+    }
+    s.scratch = move scratch
+}
+
+/// Sends what is queued, as much as each client takes without waiting.
+pub fn Server.flush(mut s: Server) needs { crimson.sys.Libc } {
+    for c in mut s.clients {
+        if c.gone { continue }
+        while c.sent < c.tx.len() {
+            let left = c.tx.view_range(c.sent, c.tx.len())
+            // MSG_DONTWAIT | MSG_NOSIGNAL
+            let n = if c.pipe { crimson.sys.Libc.write(c.out, left, left.len()) } else { crimson.sys.Libc.send(c.out, left, left.len(), 0x40 | 0x4000) }
+            if n <= 0 { break }
+            c.sent += n.to_u64()
+        }
+        if c.sent >= c.tx.len() {
+            c.tx.clear()
+            c.sent = 0
+        } else if c.sent > 1048576 {
+            c.tx.consume(c.sent)
+            c.sent = 0
+        }
+    }
+    s.sweep()
+}
+
+/// Writes Chrome's DevToolsActivePort file: the port, then the path. Only the owner may read it.
+pub fn Server.note_port(s: Server, dir: str) needs { std.sys.Fs, crimson.sys.Libc } {
+    if dir.is_empty() || s.listener < 0 { return }
+    std.sys.Fs.make_dir_all(dir) catch { _ => () }
+    let path = "$dir/DevToolsActivePort"
+    // Empty first, so that the secret is never in a file others can read
+    std.sys.Fs.write(path, []) catch { _ => return }
+    let z = std.bytes.of_str(path)
+    z.push(0)
+    if crimson.sys.Libc.mode(z, 0x180) != 0 { return }
+    std.sys.Fs.write(path, std.bytes.of_str("${s.port}\n/devtools/browser/${s.id}")) catch { _ => () }
+}
+
+/// Closes everything.
+pub fn Server.close(mut s: Server) needs { crimson.sys.Libc } {
+    s.flush()
+    for c in s.clients { if !c.pipe { let _ = crimson.sys.Libc.close(c.fd) } }
+    s.clients.clear()
+    if s.listener >= 0 { let _ = crimson.sys.Libc.close(s.listener) }
+    s.listener = -1
+}
+
+// ---------------------------------------------------------------- tests
+
+priv fn sample() -> Server {
+    let s = Server { on: true, id: "0123456789ABCDEF0123456789ABCDEF", port: 9222, salt: [1, 2, 3] }
+    s.home = s.fresh()
+    s
+}
+
+priv fn upgrade(path: str, more: str) -> str { "GET $path HTTP/1.1\r\nHost: 127.0.0.1:9222\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n$more" }
+
+/// A masked text frame, as a client sends it.
+priv fn framed(msg: [u8], fin: bool, op: u8) -> Vec<u8> {
+    let key: [u8; 4] = [7, 9, 200, 31]
+    std.bytes.Bytes.into_vec(http.ws_encode_frame(fin, op, msg, .Some(key)))
+}
+
+priv fn connected(mut s: Server) -> u64 {
+    let _ = s.join(-1, -1, false, 0)
+    let i = s.clients.len() - 1
+    s.feed(i, "${upgrade("/devtools/browser/${s.id}", "")}\r\n")
+    s.clients[i].tx.clear()
+    i
+}
+
+/// Text of everything queued for a client, frames and all.
+priv fn queued(s: Server, i: u64) -> str { crimson.text.decode(s.clients[i].tx.view_of().to_vec(), "text/plain; charset=windows-1252") }
+
+test "handshake: the right address is accepted, with the key answered" {
+    let s = sample()
+    let (out, up) = s.hello(upgrade("/devtools/browser/0123456789ABCDEF0123456789ABCDEF", ""))
+    assert up && out.starts_with("HTTP/1.1 101 ") && out.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+    let i = connected(mut s)
+    assert s.clients[i].ws && s.session(s.clients[i].serial, "") is .Some(_)
+}
+
+test "handshake: a wrong or missing identifier is refused, and the answer doesn't say which" {
+    let s = sample()
+    for path in ["/devtools/browser/0123456789ABCDEF0123456789ABCDEE", "/devtools/browser/", "/", "/devtools/browser/0123456789ABCDEF0123456789ABCDEF/x", "/devtools/page/1"] {
+        let (out, up) = s.hello(upgrade(path, ""))
+        assert !up && out.starts_with("HTTP/1.1 404 ")
+    }
+    // A server that has no secret yet accepts nothing
+    let e = Server { on: true }
+    assert !e.hello(upgrade("/devtools/browser/", "")).1
+    // A refused connection is closed and gets no session
+    let _ = s.join(-1, -1, false, 0)
+    s.feed(0, "${upgrade("/devtools/browser/guess", "")}\r\n")
+    assert s.clients[0].closing && !s.clients[0].ws && s.sessions.is_empty() && queued(s, 0).starts_with("HTTP/1.1 404")
+    s.feed(0, framed("{\"id\":1,\"method\":\"Browser.close\"}", true, 1))
+    assert s.inbox.is_empty()
+}
+
+test "handshake: web pages and other host names are refused" {
+    let s = sample()
+    let good = "/devtools/browser/0123456789ABCDEF0123456789ABCDEF"
+    assert s.hello(upgrade(good, "Origin: https://evil.example\r\n")).0.starts_with("HTTP/1.1 403 ")
+    assert s.hello(upgrade(good, "Origin: http://127.0.0.1:9222\r\n")).0.starts_with("HTTP/1.1 403 ")
+    for host in ["evil.example", "evil.example:9222", "127.0.0.1.evil.example", "localhost.evil.example:9222", "127.0.0.1:9222x", "0.0.0.0:9222", ""] {
+        let (out, up) = s.hello("GET $good HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+        assert !up && out.starts_with("HTTP/1.1 403 ")
+    }
+    for host in ["localhost:9222", "LOCALHOST", "[::1]:9222", "127.0.0.1"] {
+        assert s.hello("GET $good HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n").1
+    }
+    // Two Host lines, no Host, no key, another method
+    assert s.hello(upgrade(good, "Host: evil.example\r\n")).0.starts_with("HTTP/1.1 400 ")
+    assert s.hello("GET $good HTTP/1.1\r\nUpgrade: websocket\r\n").0.starts_with("HTTP/1.1 400 ")
+    assert !s.hello("GET $good HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n").1
+    assert s.hello("POST /json/version HTTP/1.1\r\nHost: 127.0.0.1\r\n").0.starts_with("HTTP/1.1 405 ")
+    assert s.hello("nonsense").0.starts_with("HTTP/1.1 400 ")
+}
+
+test "discovery: off unless asked for, and never for a web page" {
+    let s = sample()
+    let ask = "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:9222\r\n"
+    assert s.hello(ask).0.starts_with("HTTP/1.1 404 ") && !s.hello(ask).0.contains("0123456789ABCDEF")
+    s.discovery = true
+    let (out, up) = s.hello(ask)
+    assert !up && out.starts_with("HTTP/1.1 200 ") && out.contains("ws://127.0.0.1:9222/devtools/browser/0123456789ABCDEF0123456789ABCDEF")
+    assert s.hello("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:9222\r\nOrigin: null\r\n").0.starts_with("HTTP/1.1 403 ")
+    assert s.hello("GET /json/version HTTP/1.1\r\nHost: evil.example\r\n").0.starts_with("HTTP/1.1 403 ")
+    s.born(1, "https://a.com/\"x")
+    assert s.hello("GET /json/list HTTP/1.1\r\nHost: localhost:9222\r\n").0.contains("\"url\":\"https://a.com/\\\"x\"")
+}
+
+test "a request head that is too long closes the connection" {
+    let s = sample()
+    let _ = s.join(-1, -1, false, 0)
+    let pad = "aaaaaaaaaaaaaaaa"
+    for _i in 0..10 { pad = "$pad$pad" }
+    s.feed(0, "GET / HTTP/1.1\r\nX: $pad")
+    assert s.clients[0].closing && queued(s, 0).starts_with("HTTP/1.1 431")
+    // One that says nothing in time loses its place
+    let _ = s.join(-1, -1, false, 5)
+    s.late(HELLO + 6)
+    assert s.clients[1].gone
+}
+
+test "no more clients than the limit" {
+    let s = sample()
+    for _i in 0..MAX_CLIENTS { assert s.join(-1, -1, false, 0) }
+    assert !s.join(-1, -1, false, 0)
+}
+
+test "frames: a message, a fragmented one, a ping" {
+    let s = sample()
+    let i = connected(mut s)
+    s.feed(i, framed("{\"id\":1,\"method\":\"Browser.getVersion\"}", true, 1))
+    assert s.inbox.len() == 1 && s.inbox[0].method == "Browser.getVersion" && s.inbox[0].id == "1" && s.inbox[0].params == "{}"
+    // In three frames, arriving a byte at a time
+    let v = framed("{\"id\":2,\"me", false, 1)
+    v.push_bytes(framed("thod\":\"Target.getTargets\",\"params\":{\"a\":", false, 0))
+    v.push_bytes(framed("[1,2]},\"sessionId\":\"S\"}", true, 0))
+    for k in 0..v.len() { s.feed(i, v.view_of()[k..k + 1]) }
+    assert s.inbox.len() == 2 && s.inbox[1].method == "Target.getTargets" && s.inbox[1].params == "{\"a\":[1,2]}" && s.inbox[1].session == "S"
+    s.feed(i, framed("hi", true, 9))
+    assert s.clients[i].tx.view_of().to_vec() == [0x8a, 2, 'h', 'i'] && !s.clients[i].closing
+}
+
+test "frames: a broken one closes that client only" {
+    let s = sample()
+    let a = connected(mut s)
+    let b = connected(mut s)
+    // Not masked
+    s.feed(a, std.bytes.Bytes.into_vec(http.ws_encode_frame(true, 1, "{}", .None)))
+    assert s.clients[a].closing && !s.clients[b].closing && s.inbox.is_empty()
+    // What comes after is not read
+    s.feed(a, framed("{\"id\":1,\"method\":\"Browser.close\"}", true, 1))
+    assert s.inbox.is_empty()
+    s.feed(b, framed("{\"id\":1,\"method\":\"Browser.getVersion\"}", true, 1))
+    assert s.inbox.len() == 1
+    // A continuation with no start, a start inside a message, a reserved bit, bytes that aren't text
+    for bad in [framed("x", true, 0), [0xc1u8, 0x80, 1, 2, 3, 4], framed([0xffu8, 0xfe], true, 1)] {
+        let c = connected(mut s)
+        s.feed(c, bad)
+        assert s.clients[c].closing
+    }
+    let c = connected(mut s)
+    s.feed(c, framed("{\"id\":", false, 1))
+    s.feed(c, framed("1}", true, 1))
+    assert s.clients[c].closing && s.inbox.len() == 1
+}
+
+test "frames: a message over the limit is refused before it is read" {
+    let s = sample()
+    let i = connected(mut s)
+    // The length alone says 1 GB
+    s.feed(i, [0x81u8, 0xff, 0, 0, 0, 0, 0x40, 0, 0, 0, 1, 2, 3, 4])
+    assert s.clients[i].closing && s.clients[i].rx.is_empty()
+    // Fragments that add up past the limit
+    let k = connected(mut s)
+    s.clients[k].part = std.bytes.Bytes.from_vec(Vec.filled(MAX_MSG - 2, 32))
+    s.clients[k].open = true
+    s.feed(k, framed("abc", true, 0))
+    assert s.clients[k].closing
+}
+
+test "messages: what isn't a command gets an error answer, never a trap" {
+    assert parse(1, "{\"id\":7,\"method\":\"A.b\",\"params\":{\"x\":\"}\"},\"sessionId\":\"s\"}") is .Good { .. }
+    let codes: Vec<i64> = []
+    for line in ["", "nonsense", "[1]", "{\"id\":1", "{\"method\":\"A.b\"}", "{\"id\":\"1\",\"method\":\"A.b\"}", "{\"id\":1.5,\"method\":\"A.b\"}", "{\"id\":1}", "{\"id\":1,\"method\":5}", "{\"id\":1,\"method\":\"A.b\",\"params\":[1]}", "{\"id\":1,\"method\":\"A.b\",\"sessionId\":5}", "{\"id\":99999999999999999999,\"method\":\"A.b\"}"] {
+        match parse(1, line) {
+            .Good { .. } => codes.push(0),
+            .Bad { code, .. } => codes.push(code),
+        }
+    }
+    assert codes == [-32700, -32700, -32700, -32700, -32600, -32600, -32600, -32600, -32600, -32600, -32600, -32600]
+    let s = sample()
+    let i = connected(mut s)
+    s.feed(i, framed("{\"id\":3}", true, 1))
+    assert s.inbox.is_empty() && queued(s, i).contains("{\"id\":3,\"error\":{\"code\":-32600,") && !s.clients[i].closing
+}
+
+test "parameters are read without trusting them" {
+    let p = "{\"url\":\"a\\\"b\",\"n\":4.5,\"deep\":{\"x\":[1,{\"y\":2}]},\"on\":true,\"big\":1e400}"
+    assert text(p, "url") == "a\"b" && text(p, "n") == "" && text(p, "none") == "" && number(p, "n", 0.0) == 4.5 && number(p, "url", 7.0) == 7.0
+    assert number(p, "big", 3.0) == 3.0 && flag(p, "on", false) && !flag(p, "url", false) && part(p, "deep") == "{\"x\":[1,{\"y\":2}]}" && has(p, "on") && !has(p, "off")
+    assert items("{\"a\":[{\"n\":1},\"x\",[2]]}", "a") == ["{\"n\":1}", "\"x\"", "[2]"] && items(p, "url").is_empty() && items(p, "none").is_empty()
+    assert quote("a\"b\\\n\x1e") == "\"a\\\"b\\\\\\n\\u001e\""
+    assert whole("{\"a\":[1,{\"b\":\"}\"}]}") && !whole("{}{}") && !whole("{},\"sessionId\":\"x\"") && !whole("[1]") && !whole("{\"a\":") && !whole("")
+}
+
+test "pipe: messages end with a zero byte" {
+    let s = sample()
+    let _ = s.join(3, 4, true, 0)
+    s.feed(0, "{\"id\":1,\"method\":\"Browser.getVersion\"}\x00{\"id\":2,\"met")
+    assert s.inbox.len() == 1
+    s.feed(0, "hod\":\"A.b\"}\x00")
+    assert s.inbox.len() == 2 && s.inbox[1].method == "A.b"
+    let q = s.inbox[0]
+    s.answer(q, "{}")
+    assert s.clients[0].tx.view_of().to_vec() == std.bytes.of_str("{\"id\":1,\"result\":{}}\x00")
+}
+
+test "sessions: answers and events go only where they belong" {
+    let s = sample()
+    let a = connected(mut s)
+    let b = connected(mut s)
+    let (ca, cb) = (s.clients[a].serial, s.clients[b].serial)
+    s.sessions[0].discover = true
+    s.sessions[0].auto = true
+    s.born(5, "about:blank")
+    // The first client watches and attaches by itself; the second hears nothing
+    let out = queued(s, a)
+    assert out.contains("Target.targetCreated") && out.contains("Target.attachedToTarget") && s.clients[b].tx.is_empty()
+    let sid = s.sessions[2].id.clone()
+    assert sid.len() == 32 && s.sessions[2].tab == 5 && s.session(ca, sid) is .Some(_)
+    // A session can't be named by another client
+    assert s.session(cb, sid) is .None && !s.detach(cb, sid)
+    s.clients[a].tx.clear()
+    s.sessions[2].page = true
+    s.cast(5, 1, "Page.loadEventFired", "{\"timestamp\":1}")
+    s.cast(5, 2, "Runtime.executionContextsCleared", "{}")
+    assert queued(s, a).contains("{\"method\":\"Page.loadEventFired\",\"params\":{\"timestamp\":1},\"sessionId\":\"$sid\"}") && !queued(s, a).contains("Runtime.") && s.clients[b].tx.is_empty()
+    // The session id in an answer is quoted as the client wrote it
+    s.clients[b].tx.clear()
+    s.refuse(Cmd { client: cb, id: "4", session: "x\"y" }, -32001, "Session with given id not found.")
+    assert queued(s, b).contains("\"sessionId\":\"x\\\"y\"}")
+    // When the tab goes, its sessions go and the watcher is told
+    s.clients[a].tx.clear()
+    s.died(0)
+    assert s.sessions.len() == 2 && queued(s, a).contains("Target.detachedFromTarget") && queued(s, a).contains("Target.targetDestroyed")
+}
+
+test "an answer written by a page can't break out of its place" {
+    let s = sample()
+    let i = connected(mut s)
+    let c = s.clients[i].serial
+    s.settle(Ask { n: 1, client: c, id: "8", session: "S" }, true, "{\"result\":{\"type\":\"number\",\"value\":1}}")
+    assert queued(s, i).contains("{\"id\":8,\"result\":{\"result\":{\"type\":\"number\",\"value\":1}},\"sessionId\":\"S\"}")
+    s.clients[i].tx.clear()
+    s.settle(Ask { n: 1, client: c, id: "9", session: "S" }, true, "{},\"sessionId\":\"other\",\"x\":{}")
+    assert queued(s, i).contains("\"id\":9,\"error\"") && !queued(s, i).contains("other")
+    s.clients[i].tx.clear()
+    s.settle(Ask { n: 1, client: c, id: "10", session: "" }, false, "{\"code\":-32000,\"message\":\"no\"}")
+    assert queued(s, i).contains("{\"id\":10,\"error\":{\"code\":-32000,\"message\":\"no\"}}")
+}
+
+test "a client that doesn't read is dropped, the others stay" {
+    let s = sample()
+    let a = connected(mut s)
+    let b = connected(mut s)
+    let (ca, cb) = (s.clients[a].serial, s.clients[b].serial)
+    s.clients[a].tx = std.bytes.Bytes.from_vec(Vec.filled(MAX_OUT - 10, 0))
+    s.put(ca, "{\"method\":\"Page.loadEventFired\",\"params\":{}}")
+    s.put(cb, "{}")
+    assert s.clients[a].gone && !s.clients[b].gone && !s.clients[b].tx.is_empty()
+}
+
+test "identifiers differ and don't show the secret" {
+    let s = sample()
+    let (a, b) = (s.fresh(), s.fresh())
+    assert a.len() == 32 && a != b && a != s.id && s.loader(1) != s.loader(2) && s.loader(1) == s.loader(1) && s.loader(1).len() == 32
+}

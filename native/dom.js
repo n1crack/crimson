@@ -2,7 +2,7 @@
 // Record separator \x1e, field separator \x1f.
 (function (window) {
 'use strict'
-const RS = '\x1e', US = '\x1f', rect = __rect, STRIDE = 24, sysRandom = __random, { hide, below: gather, order, inside } = __kit; delete globalThis.__random; delete globalThis.__kit
+const RS = '\x1e', US = '\x1f', rect = __rect, STRIDE = 24, sysRandom = __random, kit = __kit, { hide, below: gather, order, inside, drain } = kit; delete globalThis.__random; delete globalThis.__kit
 /* The engine is warmed up beforehand: the clock is set when the page starts (init) */
 let now0 = __now(), date0 = Date.now()
 const N = []                       // Blood node number -> node
@@ -41,6 +41,7 @@ const say = (lv, a) => {
   if (typeof a[0] === 'string' && /%[sdifoOc]/.test(a[0])) { let i = 1; a = [a[0].replace(/%([sdifoOc%])/g, (m, c) => c === '%' ? '%' : c === 'c' ? (i++, '') : i < a.length ? show(a[i++]) : m), ...a.slice(i)] }
   op('C', lv, a.map(x => show(x)).join(' ').replace(/\s+/g, ' ').slice(0, 2000))
 }
+let tap = null                     // remote inspection (inspect.js), if a client is connected
 const con = {}
 for (const [k, l] of [['log', 0], ['info', 0], ['debug', 0], ['warn', 1], ['error', 2], ['dir', 0], ['table', 0], ['trace', 0]]) con[k] = (...a) => say(l, a)
 for (const k of ['group', 'groupCollapsed', 'groupEnd', 'time', 'timeEnd', 'timeLog', 'count', 'clear', 'profile', 'profileEnd']) con[k] = () => {}
@@ -50,7 +51,7 @@ const report = e => {
   const m = e instanceof Error ? show(e) : 'Uncaught ' + show(e)
   let stop = false
   try { const ev = new ErrorEvent('error', { message: String(e), error: e, cancelable: true }); if (typeof window.onerror === 'function') stop = window.onerror(String(e), location.href, 0, 0, e) === true; fire(window, ev); stop = stop || ev.defaultPrevented } catch (x) {}
-  if (!stop) say(2, [m])
+  if (!stop) { say(2, [m]); if (tap) tap.fail(e) }
 }
 const safe = (f, t, ...a) => { try { return f.apply(t, a) } catch (e) { if (e && e.message === 'interrupted') throw e; report(e) } }
 const unhandled = new Map()
@@ -773,11 +774,25 @@ class Document extends Node {
   get forms() { return this.getElementsByTagName('form') } get images() { return this.getElementsByTagName('img') } get links() { return walkEls(this, e => e.localName === 'a' && e._a.has('href')) } get scripts() { return this.getElementsByTagName('script') } get styleSheets() { return walkEls(this, e => e.localName === 'style').map(e => e.sheet) } get all() { return walkEls(this, () => true) }
   get cookie() { return [...jar].map(([k, v]) => k + '=' + v).join('; ') }
   set cookie(s) { const p = String(s).split(';'), i = p[0].indexOf('='), k = i < 0 ? '' : p[0].slice(0, i).trim(), v = p[0].slice(i + 1).trim(); let dead = false; for (const a of p.slice(1)) { const [n, x] = a.split('='), t = lower(n.trim()); if (t === 'max-age' && +x <= 0) dead = true; if (t === 'expires' && Date.parse(x) < Date.now()) dead = true } if (dead) jar.delete(k); else jar.set(k, v) }
-  write(...a) { const f = new DocumentFragment(); parseInto(f, a.join('')); if (running && running._p) running._p.insertBefore(f, running.nextSibling); else body.appendChild(f) } writeln(...a) { this.write(...a, '\n') } open() { return this } close() {}
+  write(...a) { if (this._w !== undefined) { hide(this, '_w', this._w + a.join('')); return } const f = new DocumentFragment(); parseInto(f, a.join('')); if (running && running._p) running._p.insertBefore(f, running.nextSibling); else body.appendChild(f) } writeln(...a) { this.write(...a, '\n') } open() { if (!running && this.readyState !== 'loading') { hide(this, '_w', ''); body.replaceChildren(); head.replaceChildren() } return this } close() { const w = this._w; if (w !== undefined) { hide(this, '_w', undefined); rewrite(w) } }
   execCommand() { return false } queryCommandSupported() { return false } elementFromPoint(x, y) { wantRects = true; let r = body; for (;;) { const k = r.children; let f = null; for (const c of k) { const q = c._r(); if (x >= q[0] && x < q[0] + q[2] && y >= q[1] && y < q[1] + q[3]) f = c } if (!f) return r; r = f } } elementsFromPoint(x, y) { const r = []; let e = this.elementFromPoint(x, y); while (e) { r.push(e); e = e.parentElement } return r } getSelection() { return selection }
   get fonts() { return { ready: Promise.resolve(), load: () => Promise.resolve([]), check: () => true, addEventListener() {}, forEach() {} } } get implementation() { return { createHTMLDocument(t) { return newDoc('<title>' + (t || '') + '</title>') }, hasFeature: () => true } } get referrer() { return referrer } get lastModified() { return new Date().toString() } get fullscreenElement() { return null } get dir() { return html.dir }
 }
 mixParent(Document.prototype); handlers(Document.prototype)
+// Replaces the whole document's contents (document.close after open and write): it loads again as a new page would
+const HEADY = new Set(['title', 'meta', 'link', 'style', 'script', 'base', 'noscript', 'template'])
+const rewrite = s => {
+  hide(document, 'readyState', 'loading'); fire(document, new Event('readystatechange'))
+  s = String(s)
+  const h = [], b = [], bodyAt = /<body\b(?:"[^"]*"|'[^']*'|[^>"'])*>/i.exec(s), htmlAt = /<html\b(?:"[^"]*"|'[^']*'|[^>"'])*>/i.exec(s)
+  const parts = t => { const f = new DocumentFragment(); parseInto(f, t); return Array.from(f.childNodes) }
+  // The parser skips html and body tags: their attributes are read from a stand-in
+  const same = (to, m) => { for (const a of Array.from(to.attributes)) to.removeAttribute(a.name); if (m) { const e = parts('<div' + m[0].slice(5))[0]; if (e && e.attributes) for (const a of Array.from(e.attributes)) to.setAttribute(a.name, a.value) } }
+  same(html, htmlAt); same(body, bodyAt)
+  for (const n of parts(bodyAt ? s.slice(0, bodyAt.index) : s)) if (!b.length && (HEADY.has(n.localName) || n.nodeType !== 1 && !String(n.nodeValue || '').trim())) h.push(n); else b.push(n)
+  if (bodyAt) b.push(...parts(s.slice(bodyAt.index + bodyAt[0].length)))
+  head.replaceChildren(...h); body.replaceChildren(...b); op('DW')
+}
 const newDoc = s => { const d = new Document(), h = make('html'), hd = make('head'), b = make('body'), k = (p, c) => { c._p = p; p.childNodes.push(c) }; k(d, h); k(h, hd); k(h, b); parseInto(b, String(s)); return d }
 window.DOMParser = class { parseFromString(s) { return newDoc(s) } }; window.XMLSerializer = class { serializeToString(n) { return outer(n) } }
 class TreeWalker { constructor(r, w, f) { this.root = this.currentNode = r; this._w = w || 0xffffffff; this._f = f ? typeof f === 'function' ? f : f.acceptNode.bind(f) : null } _ok(n) { return !!(this._w & (1 << (n.nodeType - 1))) && (!this._f || this._f(n) === 1) } nextNode() { let n = this.currentNode; for (;;) { if (n.firstChild) n = n.firstChild; else { while (n && n !== this.root && !n.nextSibling) n = n._p; if (!n || n === this.root) return null; n = n.nextSibling } if (this._ok(n)) return this.currentNode = n } } }
@@ -947,7 +962,7 @@ Object.assign(window, {
   crypto: { getRandomValues(a) { if (!ArrayBuffer.isView(a) || a.byteLength > 65536) throw new DOMException('Invalid array for getRandomValues.', 'QuotaExceededError'); sysRandom(a.buffer, a.byteOffset, a.byteLength); return a }, randomUUID() { const b = new Uint8Array(16); sysRandom(b.buffer, 0, 16); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; const h = [...b].map(x => x.toString(16).padStart(2, '0')).join(''); return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20) } },
   CSS: { supports: () => true, escape: s => String(s).replace(/([^\w\u0080-\uffff-])/g, '\\$1').replace(/^(-?)(\d)/, (m, a, d) => a + '\\3' + d + ' ') },
   scrollTo(x, y) { if (x && typeof x === 'object') y = x.top; if (y !== undefined && isFinite(y)) { scrollY_ = Math.max(+y, 0); op('S', scrollY_) } }, scrollBy(x, y) { if (x && typeof x === 'object') y = x.top; window.scrollTo(0, scrollY_ + (+y || 0)) },
-  alert(m) { say(1, ['alert:', m]); op('M', String(m)) }, confirm(m) { say(1, ['confirm:', m]); return false }, prompt(m) { say(1, ['prompt:', m]); return null }, print() {}, focus() {}, blur() {}, close() {}, stop() {}, moveTo() {}, resizeTo() {}, find: () => false, getSelection: () => selection, open(u) { if (u) op('W', resolve(u)); return null },
+  alert(m = '') { say(1, ['alert:', m]); op('M', String(m)); if (tap) tap.ask('alert', String(m), '') }, confirm(m = '') { say(1, ['confirm:', m]); if (tap) tap.ask('confirm', String(m), ''); return false }, prompt(m = '', v = '') { say(1, ['prompt:', m]); if (tap) tap.ask('prompt', String(m), String(v)); return null }, print() {}, focus() {}, blur() {}, close() {}, stop() {}, moveTo() {}, resizeTo() {}, find: () => false, getSelection: () => selection, open(u) { if (u) op('W', resolve(u)); return null },
   postMessage(d) { setTimeout(() => fire(window, new MessageEvent('message', { data: d, origin: here.origin, source: window })), 0) },
   queueMicrotask: window.queueMicrotask || (f => { Promise.resolve().then(f) }), structuredClone: v => { const seen = new Map(), c = x => { if (x === null || typeof x !== 'object') return x; if (seen.has(x)) return seen.get(x); if (x instanceof Date) return new Date(x); let r; if (x instanceof Map) { r = new Map(); seen.set(x, r); x.forEach((v, k) => r.set(c(k), c(v))); return r } if (x instanceof Set) { r = new Set(); seen.set(x, r); x.forEach(v => r.add(c(v))); return r } if (ArrayBuffer.isView(x)) return x.slice(); r = Array.isArray(x) ? [] : {}; seen.set(x, r); for (const k of Object.keys(x)) r[k] = c(x[k]); return r }; return c(v) },
 })
@@ -1011,7 +1026,7 @@ function flush() {
   dirty = []
 }
 const finish = () => {
-  if (unhandled.size) { const v = [...unhandled]; unhandled.clear(); for (const [p, r] of v) { const e = new PromiseRejectionEvent('unhandledrejection', { cancelable: true, promise: p, reason: r }); if (fire(window, e)) say(2, ['Uncaught promise error:', r]) } }
+  if (unhandled.size) { const v = [...unhandled]; unhandled.clear(); for (const [p, r] of v) { const e = new PromiseRejectionEvent('unhandledrejection', { cancelable: true, promise: p, reason: r }); if (fire(window, e)) { say(2, ['Uncaught promise error:', r]); if (tap) tap.fail(r, true) } } }
   flush()
   if (stored) { stored = false; op('D', JSON.stringify([[...local], [...session]])) }
   if (prevented) { prevented = false; op('P') }
@@ -1082,8 +1097,12 @@ const OPS = {
   submit(a, b) { const t = N[+a]; if (t && !fire(t, new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: b ? N[+b] || null : null }))) prevented = true },
   url(a) { const old = here.href; here = new URL(a); if (old !== a) { fire(window, new PopStateEvent('popstate', { state })); fire(window, new HashChangeEvent('hashchange', { oldURL: old, newURL: a })) } },
   run(a) { (0, eval)(a) },
+  // Remote inspection; only the browser process sends these (docs in src/cdp.blood)
+  cdpon(a) { if (!tap) { tap = kit.inspect()({ window, N, op, fire, asUser, flush, say, rewrite, scrollTo: y => window.scrollTo(0, y), viewport: () => [vw, vh], rects: () => { wantRects = true } }, kit); tap.on(+a) } },
+  world(a) { if (tap) tap.world(+a) }, bind(a, b) { if (tap) tap.bind(a, b ? +b : 0) }, early(a, b) { if (tap) tap.early(+a, b) },
+  cdp(a, b) { if (tap) tap.call(a, b) },
   eval(a) { let r; try { r = (0, eval)(a) } catch (e) { say(2, [e]); return } window.$_ = r; op('C', 4, show(r, 1).slice(0, 2000)) },
 }
 const USER = new Set(['mouse', 'key', 'input', 'change', 'submit'])
-hide(window, '__crimson', (o, a, b) => { if (USER.has(o) && !a.startsWith('move') && !a.startsWith('wheel')) asUser(() => safe(OPS[o], null, a, b)); else safe(OPS[o], null, a, b); return finish() })
+hide(window, '__crimson', (o, a, b) => { if (USER.has(o) && !a.startsWith('move') && !a.startsWith('wheel')) asUser(() => safe(OPS[o], null, a, b)); else safe(OPS[o], null, a, b); drain(); return finish() })
 })(globalThis)

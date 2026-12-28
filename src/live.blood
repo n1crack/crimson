@@ -53,7 +53,21 @@ pub struct Live {
     wheel: bool = false
     /// Tracker scripts aren't loaded
     guard: bool = false
+    /// Remote inspection (src/cdp.blood): number of the main context; 0 off
+    cdp: u64 = 0
+    /// Calls to make right after inspection is turned on, before any script of the page: world, bind, early
+    pre: Vec<Note> = []
+    /// Answers and events of the inspected page, in order
+    mail: Vec<Mail> = []
+    /// The script wrote the document anew
+    rewritten: bool = false
 }
+
+/// A record for the remote client. X: request number, "1"/"0", JSON. XE: event name, JSON. XD: dialog type, message, default.
+pub struct Mail { kind: str, a: str, b: str = "", c: str = "" }
+
+/// The most records kept for a client that doesn't take them
+const MAILS: u64 = 100000
 
 /// The next event
 pub struct Note { op: str, a: str, b: str = "" }
@@ -267,7 +281,9 @@ priv fn put(mut v: Vec<f32>, mut seen: Vec<bool>, k: u64, x: f32, y: f32, w: f32
 
 /// Result of a call
 @derive(Copy)
-pub struct Done { prevented: bool = false, changed: bool = false }
+pub struct Done { prevented: bool = false, changed: bool = false
+    /// The engine call itself failed (out of time or memory, a crashed process)
+    failed: bool = false }
 
 /// Gives an event to the script side and applies the changes.
 pub fn turn(mut p: crimson.page.Page, op: str, a: str, b: str, ms: u32, mut jobs: Vec<crimson.net.Job>, mut acts: Vec<Act>) -> Done needs { crimson.js.Engine, std.sys.Clock } {
@@ -279,6 +295,7 @@ pub fn turn(mut p: crimson.page.Page, op: str, a: str, b: str, ms: u32, mut jobs
     let s = crimson.js.output(p.live.js)
     let r = Done {}
     if bad { log(mut p, 2, s) } else { r = apply(mut p, s, mut jobs, mut acts) }
+    r.failed = bad
     let took = std.sys.Clock.now() - t
     p.live.spent += took
     if took > 300_000_000 { log(mut p, 1, "Long task: ${took / 1000000} ms, $op") }
@@ -368,6 +385,15 @@ priv fn apply(mut p: crimson.page.Page, s: str, mut jobs: Vec<crimson.net.Job>, 
             }
             "C" => if f.len() > 2 { log(mut p, std.num.max(number(f[1]), 0).to_u8(), std.text.join(f.slice(2, f.len()), " ")) },
             "M" => {}
+            // What the page says here is text for the client only: src/cdp.blood checks it again
+            "X" => if f.len() > 3 && p.live.mail.len() < MAILS { p.live.mail.push(Mail { kind: "X", a: "${f[1]}", b: "${f[2]}", c: std.text.join(f.slice(3, f.len()), US) }) },
+            "XE" => if f.len() > 2 && p.live.mail.len() < MAILS { p.live.mail.push(Mail { kind: "XE", a: "${f[1]}", b: std.text.join(f.slice(2, f.len()), US) }) },
+            "XD" => if f.len() > 3 && p.live.mail.len() < MAILS { p.live.mail.push(Mail { kind: "XD", a: "${f[1]}", b: "${f[2]}", c: "${f[3]}" }) },
+            "DW" => {
+                // ready and load are sent again once the new pictures and styles are in
+                if p.live.phase >= 3 { p.live.phase = 2 }
+                p.live.rewritten = true
+            }
             "WH" => { p.live.wheel = true }
             "D" => if f.len() > 1 {
                 p.live.store = "${f[1]}"
@@ -487,6 +513,11 @@ pub fn step(mut p: crimson.page.Page, mut jobs: Vec<crimson.net.Job>, mut acts: 
         let head = std.text.join([p.url.clone(), "${p.input.vw}", "${p.input.vh}", if p.input.quirks { "1" } else { "0" }, "", p.live.store.clone()], US)
         let body = pack(p.input.doc, p.input.styles.base_nodes)
         let _ = turn(mut p, "init", body, head, 4000, mut jobs, mut acts)
+        if p.live.cdp != 0 {
+            let main = "${p.live.cdp}"
+            let _ = turn(mut p, "cdpon", main, "", 2000, mut jobs, mut acts)
+            for q in std.mem.take(mut p.live.pre) { let _ = turn(mut p, q.op, q.a, q.b, 4000, mut jobs, mut acts) }
+        }
         // The script texts are in the engine now
         for i in 0..p.input.doc.nodes.len() { if p.input.doc.nodes[i].tag == "script" { for k in p.input.doc.nodes[i].kids { p.input.doc.nodes[k.to_u64()].text = "" } } }
         send_boxes(mut p)

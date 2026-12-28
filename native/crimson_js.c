@@ -16,10 +16,16 @@ static const char dom_js[] = {
 #embed "dom.js"
     , 0
 };
+static const char inspect_js[] = {
+#embed "inspect.js"
+    , 0
+};
+#define WORLDS 65
 
 typedef struct Source { char *name; char *text; size_t len; uint8_t *code; size_t code_n; struct Source *next; } Source;
 struct Je {
     JSRuntime *rt; JSContext *ctx;
+    JSContext *worlds[WORLDS]; int worlds_n;   /* [0] is the page itself; the rest are isolated worlds of automation clients */
     char *out; size_t len, cap;
     double deadline;
     float *rects; size_t rects_n;
@@ -213,6 +219,42 @@ static JSModuleDef *mod_load(JSContext *c, const char *name, void *p) {
     JS_ThrowReferenceError(c, "module not loaded: %s", name); return NULL;
 }
 
+static void drain(Dj *d);
+/* Promise jobs run before an op's changes are collected, so their changes go out in the same answer */
+static JSValue js_drain(JSContext *c, JSValueConst t, int n, JSValueConst *a) { drain(JS_GetRuntimeOpaque(JS_GetRuntime(c))); return JS_UNDEFINED; }
+/* A new set of globals and built-ins in the same engine; its number, or -1 */
+static JSValue js_world(JSContext *c, JSValueConst t, int n, JSValueConst *a) {
+    Dj *d = JS_GetRuntimeOpaque(JS_GetRuntime(c));
+    if (d->worlds_n >= WORLDS) return JS_NewInt32(c, -1);
+    JSContext *w = JS_NewContext(d->rt);
+    if (!w) return JS_ThrowOutOfMemory(c);
+    JS_SetContextOpaque(w, d);
+    d->worlds[d->worlds_n] = w;
+    return JS_NewInt32(c, d->worlds_n++);
+}
+static JSContext *world_at(Dj *d, JSContext *c, JSValueConst v) { int32_t i; return JS_ToInt32(c, &i, v) || i < 0 || i >= d->worlds_n ? NULL : d->worlds[i]; }
+static JSValue js_global(JSContext *c, JSValueConst t, int n, JSValueConst *a) {
+    JSContext *w = world_at(JS_GetRuntimeOpaque(JS_GetRuntime(c)), c, a[0]);
+    return w ? JS_GetGlobalObject(w) : JS_ThrowRangeError(c, "no such world");
+}
+/* run(world, source, name): the value of a script */
+static JSValue js_run(JSContext *c, JSValueConst t, int n, JSValueConst *a) {
+    JSContext *w = world_at(JS_GetRuntimeOpaque(JS_GetRuntime(c)), c, a[0]);
+    if (!w) return JS_ThrowRangeError(c, "no such world");
+    size_t len; const char *s = JS_ToCStringLen(c, &len, a[1]), *f = s ? JS_ToCString(c, a[2]) : NULL;
+    JSValue r = f ? JS_Eval(w, s, len, f, JS_EVAL_TYPE_GLOBAL) : JS_EXCEPTION;
+    if (f) JS_FreeCString(c, f);
+    if (s) JS_FreeCString(c, s);
+    return r;
+}
+/* The inspection script is read only when a client asks for it. It lives in a world of its own: a page that changes Array or JSON can't mislead it */
+static JSValue js_inspect(JSContext *c, JSValueConst t, int n, JSValueConst *a) {
+    Dj *d = JS_GetRuntimeOpaque(JS_GetRuntime(c));
+    JSValue i = js_world(c, t, 0, NULL);
+    if (JS_IsException(i)) return i;
+    return JS_Eval(d->worlds[d->worlds_n - 1], inspect_js, sizeof inspect_js - 1, "crimson:inspect.js", JS_EVAL_TYPE_GLOBAL);
+}
+
 static void on_reject(JSContext *c, JSValueConst promise, JSValueConst reason, bool handled, void *p) {
     JSValue g = JS_GetGlobalObject(c), f = JS_GetPropertyStr(c, g, "__rejected");
     if (JS_IsFunction(c, f)) { JSValueConst a[3] = { promise, reason, JS_NewBool(c, handled) }; JS_FreeValue(c, JS_Call(c, f, JS_UNDEFINED, 3, a)); }
@@ -233,7 +275,8 @@ Je *je_new(void) {
     JS_SetModuleLoaderFunc(d->rt, mod_name, mod_load, d);
     d->ctx = JS_NewContext(d->rt);
     if (!d->ctx) { JS_FreeRuntime(d->rt); free(d); return 0; }
-    JS_SetContextOpaque(d->ctx, d);
+    JS_SetContextOpaque(d->ctx, d); JS_SetRuntimeOpaque(d->rt, d);
+    d->worlds[0] = d->ctx; d->worlds_n = 1;
     JS_SetHostPromiseRejectionTracker(d->rt, on_reject, d);
     JSValue g = JS_GetGlobalObject(d->ctx);
     JS_SetPropertyStr(d->ctx, g, "__now", JS_NewCFunction(d->ctx, js_now, "now", 0));
@@ -245,6 +288,11 @@ Je *je_new(void) {
     JS_SetPropertyStr(d->ctx, kit, "below", JS_NewCFunction(d->ctx, js_below, "below", 2));
     JS_SetPropertyStr(d->ctx, kit, "order", JS_NewCFunction(d->ctx, js_order, "order", 2));
     JS_SetPropertyStr(d->ctx, kit, "inside", JS_NewCFunction(d->ctx, js_inside, "inside", 2));
+    JS_SetPropertyStr(d->ctx, kit, "drain", JS_NewCFunction(d->ctx, js_drain, "drain", 0));
+    JS_SetPropertyStr(d->ctx, kit, "world", JS_NewCFunction(d->ctx, js_world, "world", 0));
+    JS_SetPropertyStr(d->ctx, kit, "global", JS_NewCFunction(d->ctx, js_global, "global", 1));
+    JS_SetPropertyStr(d->ctx, kit, "run", JS_NewCFunction(d->ctx, js_run, "run", 3));
+    JS_SetPropertyStr(d->ctx, kit, "inspect", JS_NewCFunction(d->ctx, js_inspect, "inspect", 0));
     JS_SetPropertyStr(d->ctx, g, "__kit", kit);
     JS_FreeValue(d->ctx, g);
     double t0 = now_ms();

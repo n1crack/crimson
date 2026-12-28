@@ -13,7 +13,8 @@ Website: [n1crack.github.io/crimson](https://n1crack.github.io/crimson/)
 - **Its own engine.** The HTML parser, CSS cascade, flex/grid/table layout, text selection, forms and painting live in this repository. It is not a Chromium, WebKit or Gecko shell.
 - **Sandboxed scripts.** Page JavaScript runs in a separate, locked-down process that can't open files, reach the network or start programs.
 - **Built for AI agents.** A built-in MCP server lets an agent open, read, click and type. You can watch its cursor move and pause it at any time.
-- **Headless mode.** Render any page to a PNG with one command.
+- **Headless mode.** Render any page to a PNG, or read it as Markdown, with one command.
+- **Puppeteer and Playwright (early).** Both connect over the Chrome DevTools Protocol without changes; much of the protocol is still missing.
 - **Frugal.** Images are decoded only near the visible area, close to their on-screen size, and released when you scroll away.
 
 ## Requirements
@@ -52,7 +53,12 @@ blood build crimson.main -o ./crimson
 ./crimson                                          # start page
 ./crimson https://en.wikipedia.org/wiki/Crimson    # open an address
 ./crimson --png out.png https://example.com 1280 800   # save a screenshot, no window
+./crimson --markdown https://example.com           # print the page as Markdown
 ```
+
+### Pages as Markdown
+
+`--markdown URL` prints the page's main content: headings, links, lists, tables, code and described images, including text added by scripts and leaving out what a reader can't see. Add `--all` for the whole page with its navigation and footer. It starts with the title and address as front matter, and exits with status 1 if the page couldn't be opened.
 
 ### Keyboard shortcuts
 
@@ -115,11 +121,32 @@ Add `--headless` after `--mcp` to run without a window.
 |---|---|
 | `open`, `back`, `forward` | Navigate |
 | `read` | Return the visible text and interactive elements, each with a `ref` |
+| `markdown` | Return the page's main content as Markdown |
 | `click`, `type`, `select`, `scroll` | Act on an element by its `ref` |
 | `tabs` | List, open, select and close tabs |
 | `screenshot` | Return a PNG of the window |
 
 While an agent works, the page gets a purple outline, its cursor shows what it is doing, and the address field offers a pause button. Agents can't type into password fields or open local files.
+
+## Puppeteer and Playwright (experimental)
+
+Crimson speaks part of the Chrome DevTools Protocol. Opening pages, navigating, evaluating code, isolated worlds and screenshots work. Mouse and keyboard input, network events, request interception and cookies are not there yet.
+
+```js
+import puppeteer from 'puppeteer-core'
+
+const browser = await puppeteer.launch({ executablePath: './crimson', headless: true })
+const page = await browser.newPage()
+await page.goto('https://example.com')
+console.log(await page.title())
+await browser.close()
+```
+
+The port is off unless `--remote-debugging-port` or `--remote-debugging-pipe` is given. Whoever can connect to it controls the browser, so:
+
+- It listens on 127.0.0.1 only, at an address with a 128-bit random identifier. Requests from web pages and other host names are refused.
+- `/json/version` and `/json/list` would give that identifier away: they answer only with `--remote-debugging-discovery`.
+- `file:` pages are refused unless `--allow-file-access` is given.
 
 ## Security
 
@@ -139,7 +166,7 @@ Not sandboxed yet: HTML, CSS, layout and image decoding (Blood code), web fonts 
 
 ## Roadmap
 
-1. Puppeteer and Playwright support through the Chrome DevTools Protocol
+1. Complete Puppeteer and Playwright support through the Chrome DevTools Protocol
 2. Selenium support through WebDriver
 3. Record a page session and replay it exactly
 4. More of the browser inside the sandbox, starting with fonts and video
@@ -160,7 +187,10 @@ blood lint
 | `src/page.blood`, `live.blood`, `net.blood` | Page loading, scripts and network |
 | `src/main.blood`, `shell.blood`, `x11.blood` | Application, interface and window |
 | `src/agent.blood` | MCP server |
+| `src/cdp.blood` | Chrome DevTools Protocol server |
+| `src/markdown.blood` | Pages as Markdown |
 | `native/dom.js` | The DOM and web APIs that page scripts see |
+| `native/inspect.js` | Evaluation and object handles for automation |
 | `native/crimson_box.c`, `crimson_js.c` | Script sandbox and engine bindings |
 
 ## Third-party code

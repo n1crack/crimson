@@ -1,0 +1,676 @@
+/// The page as Markdown: what a reader sees, with headings, links, lists, tables and code kept.
+/// Works on the styled document, so text added by scripts is included and hidden text is not.
+namespace crimson.markdown
+
+const NONE: u32 = 0xffffffff
+const DEEP: u32 = 380
+/// Cells of one row; a hostile colspan must not fill memory
+const WIDE: u64 = 100
+
+/// `main`: only the main content, without navigation, page header and footer.
+pub fn of_page(p: crimson.page.Page, main: bool) -> str {
+    if !p.ready { return "" }
+    render(p.input.doc, p.input.styles, p.url, main)
+}
+
+pub fn render(d: crimson.dom.Doc, st: crimson.style.Styles, url: str, main: bool) -> str {
+    let from: u32 = 0
+    if main { from = content(d, st) }
+    let w = Out { base: if d.base.is_empty() { url.clone() } else { d.base.clone() }, main }
+    walk(d, st, from, mut w, 0)
+    let out = "---\ntitle: ${std.json.encode(d.title.trim().clone())}\nurl: ${std.json.encode(url.clone())}\n"
+    let about = meta(d, "description")
+    if !about.is_empty() { out.push("description: ${std.json.encode(about)}\n") }
+    out.push("---\n\n")
+    if main && !w.titled && !d.title.trim().is_empty() { out.push("# ${escape(std.text.join(crimson.text.words(d.title), " "), false, false)}\n\n") }
+    out.push(w.text.trim())
+    out.push("\n")
+    out
+}
+
+priv fn meta(d: crimson.dom.Doc, name: str) -> str {
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].tag == "meta" && crimson.text.lower(d.attr_or(i.to_u32(), "name", "")) == name { return std.text.join(crimson.text.words(d.attr_or(i.to_u32(), "content", "")), " ") }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------- writing
+
+struct Out {
+    text: str = ""
+    base: str = ""
+    main: bool = false
+    /// What every new line starts with (quotes, list indentation)
+    prefix: str = ""
+    /// Line breaks owed before the next text (2 leaves an empty line)
+    gap: u8 = 0
+    space: bool = false
+    /// Nothing written since the start or since a list marker
+    fresh: bool = true
+    /// The text began with white space
+    lead: bool = false
+    /// One line: blocks are separated by a space
+    flat: bool = false
+    /// Inside a table cell
+    cell: bool = false
+    strong: bool = false
+    em: bool = false
+    link: bool = false
+    heading: bool = false
+    /// A first-level heading was written
+    titled: bool = false
+}
+
+priv fn Out.brk(mut w: Out, n: u8) {
+    if w.fresh { return }
+    if w.flat { w.space = true } else if n > w.gap { w.gap = n }
+}
+
+/// Pays the owed line breaks or space.
+priv fn Out.ready(mut w: Out) {
+    if w.gap > 0 {
+        w.text.push("\n")
+        if w.gap > 1 { w.text.push("${w.prefix.trim_end()}\n") }
+        w.text.push(w.prefix)
+    } else if w.space && !w.fresh { w.text.push(" ") }
+    w.gap = 0
+    w.space = false
+    w.fresh = false
+}
+
+priv fn Out.put(mut w: Out, s: str) { if !s.is_empty() { w.ready(); w.text.push(s) } }
+
+/// A new empty writer for text that must fit on one line.
+priv fn Out.inner(w: Out) -> Out { Out { base: w.base.clone(), main: w.main, flat: true, cell: w.cell, strong: w.strong, em: w.em, link: w.link, heading: w.heading } }
+
+/// Writes inline text between marks; white space at its ends stays outside.
+priv fn Out.wrap(mut w: Out, q: Out, open: str, close: str) {
+    if q.lead { if w.fresh { w.lead = true } else { w.space = true } }
+    if q.text.is_empty() { return }
+    w.put("$open${q.text}$close")
+    w.space = q.space
+}
+
+/// Starts a list item or quote: `mark` on the first line, `more` before the later ones. Returns the prefix to go back to.
+priv fn Out.enter(mut w: Out, gap: u8, mark: str, more: str) -> str {
+    w.brk(gap)
+    w.put(mark)
+    w.fresh = true
+    let old = w.prefix.clone()
+    w.prefix.push(more)
+    old
+}
+
+priv fn Out.leave(mut w: Out, move old: str, gap: u8) {
+    w.prefix = move old
+    w.fresh = false
+    w.space = false
+    w.gap = gap
+}
+
+priv fn alnum(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80 }
+
+/// Text that must not be read as Markdown. `start`: it begins a line.
+priv fn escape(s: str, start: bool, cell: bool) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len() + 8)
+    let n = s.len()
+    let digits: u64 = 0
+    while start && digits < n && s.byte(digits) >= '0' && s.byte(digits) <= '9' { digits += 1 }
+    for i in 0..n {
+        let c = s.byte(i)
+        let hit = match c {
+            '\\' | '`' | '*' | '[' | ']' | '<' => true,
+            '|' => cell || (start && i == 0),
+            '_' => !(i > 0 && i + 1 < n && alnum(s.byte(i - 1)) && alnum(s.byte(i + 1))),
+            '#' | '-' | '+' | '>' | '=' | '~' => start && i == 0,
+            '.' | ')' => digits > 0 && i == digits && (i + 1 == n || s.byte(i + 1) == ' '),
+            _ => false,
+        }
+        if hit { out.push('\\') }
+        out.push(c)
+    }
+    out.into_str() catch { _ => "" }
+}
+
+/// An address that can stand in parentheses; "" if it isn't worth a link.
+priv fn target(base: str, href: str) -> str {
+    let u = crimson.net.resolve(base, href)
+    if !(u.starts_with("http:") || u.starts_with("https:") || u.starts_with("mailto:") || u.starts_with("tel:") || u.starts_with("file:")) { return "" }
+    let out: Vec<u8> = Vec.with_capacity(u.len())
+    for i in 0..u.len() {
+        let c = u.byte(i)
+        let code = match c { '(' => "%28", ')' => "%29", '<' => "%3C", '>' => "%3E", '\\' => "%5C", '|' => "%7C", _ => if c <= ' ' { "%20" } else { "" } }
+        if code.is_empty() { out.push(c) } else { for k in 0..code.len() { out.push(code.byte(k)) } }
+    }
+    out.into_str() catch { _ => "" }
+}
+
+/// A run of backticks longer than any in the text.
+priv fn fence(s: str, least: u64) -> str {
+    let most: u64 = 0
+    let run: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '`' { run += 1 } else { run = 0 }
+        if run > most { most = run }
+    }
+    let out = ""
+    for _ in 0..std.num.max(least, most + 1) { out.push("`") }
+    out
+}
+
+// ---------------------------------------------------------------- the document
+
+priv fn level(tag: str) -> u64 { if tag.len() == 2 && tag.byte(0) == 'h' && tag.byte(1) >= '1' && tag.byte(1) <= '6' { (tag.byte(1) - '0').to_u64() } else { 0 } }
+
+/// Never part of the text.
+priv fn mute(tag: str) -> bool {
+    match tag { "script" | "style" | "noscript" | "template" | "svg" | "iframe" | "object" | "canvas" | "video" | "audio" | "select" | "textarea" | "input" | "datalist" | "head" | "title" | "meta" | "link" => true, _ => false }
+}
+
+/// Around the content rather than in it.
+priv fn aside(d: crimson.dom.Doc, n: u32) -> bool {
+    match d.nodes[n.to_u64()].tag { "nav" | "footer" | "aside" | "dialog" => return true, _ => {} }
+    match d.attr_or(n, "role", "") { "navigation" | "contentinfo" | "complementary" | "banner" | "search" | "dialog" | "alertdialog" => return true, _ => {} }
+    d.attr_or(n, "aria-hidden", "") == "true"
+}
+
+priv fn gone(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32) -> bool {
+    let k = n.to_u64()
+    k >= st.list.len() || k >= d.nodes.len() || (!d.nodes[k].tag.is_empty() && (st.list[k].display == .None || mute(d.nodes[k].tag)))
+}
+
+/// Text length of every element: (all, inside links), without what surrounds the content.
+priv fn weigh(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32, link: bool, mut all: Vec<u64>, mut links: Vec<u64>, depth: u32) {
+    if depth > DEEP || gone(d, st, n) { return }
+    let k = n.to_u64()
+    if d.nodes[k].tag.is_empty() {
+        if st.list[k].hidden { return }
+        let c: u64 = 0
+        let t = d.nodes[k].text
+        for i in 0..t.len() { if !crimson.text.is_space(t.byte(i)) { c += 1 } }
+        all[k] = c
+        if link { links[k] = c }
+        return
+    }
+    if aside(d, n) { return }
+    let a = link || d.nodes[k].tag == "a"
+    for i in 0..d.nodes[k].kids.len() {
+        let q = d.nodes[k].kids[i]
+        weigh(d, st, q, a, mut all, mut links, depth + 1)
+        if q.to_u64() < all.len() {
+            all[k] += all[q.to_u64()]
+            links[k] += links[q.to_u64()]
+        }
+    }
+}
+
+/// The element holding the main content; 0 if the page has no clear one.
+priv fn content(d: crimson.dom.Doc, st: crimson.style.Styles) -> u32 {
+    let all: Vec<u64> = Vec.filled(d.nodes.len(), 0)
+    let links: Vec<u64> = Vec.filled(d.nodes.len(), 0)
+    if d.nodes.is_empty() { return 0 }
+    weigh(d, st, 0, false, mut all, mut links, 0)
+    let total = all[0]
+    // What the page itself says comes first
+    let best = NONE
+    let articles: u64 = 0
+    for i in 0..d.nodes.len() {
+        let n = i.to_u32()
+        if d.nodes[i].tag == "article" && all[i] > 0 { articles += 1 }
+        if (d.nodes[i].tag == "main" || d.attr_or(n, "role", "") == "main") && all[i] * 4 >= total && (best == NONE || all[i] > all[best.to_u64()]) { best = n }
+    }
+    if best == NONE { for i in 0..d.nodes.len() { if d.nodes[i].tag == "article" && all[i] * 2 >= total && (best == NONE || all[i] > all[best.to_u64()]) { best = i.to_u32() } } }
+    if best != NONE && all[best.to_u64()] > 0 { return best }
+    if articles > 1 { return 0 }
+    // Otherwise follow the running text (links don't count) down to where it spreads out
+    let at: u32 = 0
+    for _ in 0..DEEP {
+        let k = at.to_u64()
+        let sum = all[k] - links[k]
+        if sum < 200 { break }
+        let next = NONE
+        for i in 0..d.nodes[k].kids.len() {
+            let q = d.nodes[k].kids[i].to_u64()
+            if q < all.len() && !d.nodes[q].tag.is_empty() && (all[q] - links[q]) * 10 >= sum * 8 { next = q.to_u32() }
+        }
+        if next == NONE { break }
+        match d.nodes[next.to_u64()].tag { "p" | "pre" | "table" | "ul" | "ol" | "blockquote" | "tbody" => break, _ => {} }
+        at = next
+    }
+    at
+}
+
+priv fn blocky(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32) -> bool {
+    match d.nodes[n.to_u64()].tag { "p" | "ul" | "ol" | "li" | "pre" | "table" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "hr" | "dt" | "dd" => return true, _ => {} }
+    match st.list[n.to_u64()].display { .Inline | .InlineBlock | .InlineFlex | .Contents => false, _ => true }
+}
+
+/// Is there a block inside? The first heading in it is reported too (0: none).
+priv fn blocks(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32, depth: u32) -> (bool, u64) {
+    let any = false
+    if depth > DEEP { return (false, 0) }
+    for i in 0..d.nodes[n.to_u64()].kids.len() {
+        let q = d.nodes[n.to_u64()].kids[i]
+        if gone(d, st, q) || d.nodes[q.to_u64()].tag.is_empty() { continue }
+        let l = level(d.nodes[q.to_u64()].tag)
+        if l > 0 { return (true, l) }
+        if blocky(d, st, q) { any = true }
+        let (b, h) = blocks(d, st, q, depth + 1)
+        if h > 0 { return (true, h) }
+        any = any || b
+    }
+    (any, 0)
+}
+
+priv fn kids(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32, mut w: Out, depth: u32) {
+    let k = n.to_u64()
+    // Items of a flex box or grid stand apart even without white space between them
+    let apart = match st.list[k].display { .Flex | .InlineFlex | .Grid => true, _ => false }
+    for i in 0..d.nodes[k].kids.len() {
+        if apart && i > 0 && !w.fresh { w.space = true }
+        walk(d, st, d.nodes[k].kids[i], mut w, depth + 1)
+    }
+}
+
+priv fn walk(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32, mut w: Out, depth: u32) {
+    let k = n.to_u64()
+    if depth > DEEP || gone(d, st, n) { return }
+    let tag = d.nodes[k].tag
+    if tag.is_empty() {
+        if !st.list[k].hidden { words(d.nodes[k].text, mut w) }
+        return
+    }
+    if w.main && depth > 0 && (aside(d, n) || (tag == "header" && !within(d, n))) { return }
+    let l = level(tag)
+    if l > 0 { heading(d, st, n, l, false, mut w, depth); return }
+    match tag {
+        "br" => {
+            if w.flat { w.space = true } else if !w.fresh && w.gap == 0 { w.text.push("  "); w.gap = 1; w.space = false }
+            return
+        }
+        "hr" => { if !w.flat { w.brk(2); w.put("---"); w.brk(2) }; return }
+        "img" => { image(d, st, n, mut w); return }
+        "a" => { anchor(d, st, n, mut w, depth); return }
+        "pre" => if !w.flat { code_block(d, st, n, mut w); return },
+        "code" | "kbd" | "samp" | "tt" => { code(d, st, n, mut w); return }
+        "strong" | "b" | "em" | "i" => if !blocks(d, st, n, 0).0 {
+            let bold = tag == "strong" || tag == "b"
+            let q = w.inner()
+            let mark = if bold { if w.strong || w.heading { "" } else { "**" } } else if w.em { "" } else { "*" }
+            if bold { q.strong = true } else { q.em = true }
+            kids(d, st, n, mut q, depth)
+            w.wrap(q, mark, mark)
+            return
+        },
+        "button" => if !w.heading { return },
+        "ul" | "ol" | "menu" => if !w.flat { list(d, st, n, tag == "ol", mut w, depth); return },
+        "blockquote" => if !w.flat {
+            let old = w.enter(2, "> ", "> ")
+            kids(d, st, n, mut w, depth)
+            w.leave(move old, 2)
+            return
+        },
+        "table" => if !w.flat && is_data(d, st, n) { table(d, st, n, mut w, depth); return },
+        "dt" => {
+            w.brk(2)
+            let q = w.inner()
+            q.strong = true
+            q.heading = true
+            kids(d, st, n, mut q, depth)
+            w.wrap(q, "**", "**")
+            w.brk(1)
+            return
+        }
+        "td" | "th" => { if !w.fresh { w.space = true }; kids(d, st, n, mut w, depth); if !w.fresh { w.space = true }; return }
+        _ => {}
+    }
+    let gap: u8 = if !blocky(d, st, n) { 0 } else { match tag { "tr" | "dd" | "li" => 1, _ => 2 } }
+    let (g, s, fr, len) = (w.gap, w.space, w.fresh, w.text.len())
+    if gap > 0 { w.brk(gap) }
+    kids(d, st, n, mut w, depth)
+    // A block holding only a sign ("+", "×") is a control drawn as text
+    if gap > 0 && w.main && w.text.len() > len && sign(w.text[len..]) {
+        w.text = "${w.text[..len]}"
+        w.fresh = fr
+    }
+    // An empty block separates nothing
+    if gap > 0 { if w.text.len() == len { w.gap = g; w.space = s || w.space } else { w.brk(gap) } }
+}
+
+priv fn sign(s: str) -> bool {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if alnum(s.byte(i)) && s.byte(i) < 0x80 { return false }
+        if !crimson.text.is_space(s.byte(i)) && s.byte(i) != '\\' { n += 1 }
+    }
+    // One character: at most two bytes, so letters of other scripts longer than that stay
+    n <= 1 || (n == 2 && (s.contains("×") || s.contains("·")))
+}
+
+/// Is the element in the content proper (its header is then part of the text)?
+priv fn within(d: crimson.dom.Doc, n: u32) -> bool {
+    let p = d.nodes[n.to_u64()].parent
+    for _ in 0..DEEP {
+        if p.to_u64() >= d.nodes.len() { return false }
+        let t = d.nodes[p.to_u64()].tag
+        if t == "article" || t == "main" || t == "section" { return true }
+        p = d.nodes[p.to_u64()].parent
+    }
+    false
+}
+
+priv fn words(s: str, mut w: Out) {
+    let v = crimson.text.words(s)
+    if s.is_empty() { return }
+    if crimson.text.is_space(s.byte(0)) { if w.fresh { w.lead = true } else { w.space = true } }
+    if v.is_empty() { return }
+    let start = !w.flat && (w.fresh || w.gap > 0)
+    w.put(escape(std.text.join(v, " "), start, w.cell))
+    if crimson.text.is_space(s.byte(s.len() - 1)) { w.space = true }
+}
+
+/// A heading; `whole`: the element is a link around it.
+priv fn heading(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32, l: u64, whole: bool, mut w: Out, depth: u32) {
+    let q = w.inner()
+    q.heading = true
+    if whole { link(d, st, n, mut q, depth) } else { kids(d, st, n, mut q, depth) }
+    if w.flat { w.space = !w.fresh; w.wrap(q, "", ""); w.space = true; return }
+    if q.text.is_empty() { return }
+    if l == 1 { w.titled = true }
+    w.brk(2)
+    w.put("${"######"[..l]} ${q.text}")
+    w.brk(2)
+}
+
+priv fn anchor(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32, mut w: Out, depth: u32) {
+    if !w.flat {
+        let (block, l) = blocks(d, st, n, 0)
+        // A card: its heading makes the link a heading
+        if l > 0 { heading(d, st, n, l, true, mut w, depth); return }
+        if block || blocky(d, st, n) { w.brk(2); link(d, st, n, mut w, depth); w.brk(2); return }
+    }
+    link(d, st, n, mut w, depth)
+}
+
+priv fn before_hash(u: str) -> str { "${u[..(u.find("#") catch { _ => u.len() })]}" }
+
+priv fn link(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32, mut w: Out, depth: u32) {
+    let q = w.inner()
+    q.link = true
+    kids(d, st, n, mut q, depth)
+    let to = if w.link { "" } else { target(w.base, d.attr_or(n, "href", "").trim()) }
+    // In a heading, a link to the heading itself is only a handle for copying its address
+    if w.heading && !to.is_empty() && to.contains("#") && before_hash(to) == before_hash(target(w.base, w.base)) {
+        if crimson.text.words(q.text).len() > 0 && std.text.join(crimson.text.words(q.text), "").len() > 4 { w.wrap(q, "", "") }
+        return
+    }
+    if q.text.is_empty() {
+        let name = d.attr_or(n, "aria-label", d.attr_or(n, "title", ""))
+        if !st.list[n.to_u64()].hidden { words(name.trim(), mut q) }
+    }
+    if to.is_empty() { w.wrap(q, "", "") } else { w.wrap(q, "[", "]($to)") }
+}
+
+priv fn image(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32, mut w: Out) {
+    let alt = std.text.join(crimson.text.words(d.attr_or(n, "alt", "")), " ")
+    // An image without a description is decoration
+    if alt.is_empty() || st.list[n.to_u64()].hidden { return }
+    let to = target(w.base, crimson.page.img_src(d, n))
+    w.put(if to.is_empty() { escape(alt, false, w.cell) } else { "![${escape(alt, false, w.cell)}]($to)" })
+}
+
+priv fn raw(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32, mut out: str, depth: u32) {
+    let k = n.to_u64()
+    if depth > DEEP || gone(d, st, n) { return }
+    if d.nodes[k].tag.is_empty() { out.push(d.nodes[k].text); return }
+    if d.nodes[k].tag == "br" { out.push("\n"); return }
+    if d.nodes[k].tag == "button" { return }
+    let line = st.list[k].display == .Block && depth > 0
+    if line && !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+    for i in 0..d.nodes[k].kids.len() { raw(d, st, d.nodes[k].kids[i], mut out, depth + 1) }
+    if line && !out.ends_with("\n") { out.push("\n") }
+}
+
+priv fn code(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32, mut w: Out) {
+    let s = ""
+    raw(d, st, n, mut s, 0)
+    let t = std.text.join(crimson.text.words(s), " ")
+    if t.is_empty() { return }
+    if w.cell { t = t.replace("|", "\\|") }
+    let f = fence(t, 1)
+    let pad = if t.starts_with("`") || t.ends_with("`") { " " } else { "" }
+    w.put("$f$pad$t$pad$f")
+}
+
+/// Language named by a class: language-x, lang-x or highlight-source-x.
+priv fn language(d: crimson.dom.Doc, n: u32, depth: u32) -> str {
+    let k = n.to_u64()
+    for i in 0..d.nodes[k].classes.len() {
+        let c = d.nodes[k].classes[i]
+        for head in ["language-", "lang-", "highlight-source-"] {
+            if !c.starts_with(head) { continue }
+            let s = c[head.len()..]
+            let fine = !s.is_empty() && s.len() <= 24
+            for j in 0..s.len() { let b = s.byte(j); if !(alnum(b) && b < 0x80) && b != '-' && b != '+' && b != '#' && b != '_' { fine = false } }
+            if fine { return "$s" }
+        }
+    }
+    if depth == 0 { for i in 0..d.nodes[k].kids.len() { let q = d.nodes[k].kids[i]; if d.nodes[q.to_u64()].tag == "code" { return language(d, q, 1) } } }
+    if depth == 0 && d.nodes[k].parent != NONE { return language(d, d.nodes[k].parent, 2) }
+    ""
+}
+
+priv fn code_block(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32, mut w: Out) {
+    let s = ""
+    raw(d, st, n, mut s, 0)
+    s = s.replace("\r", "")
+    let e = s.len()
+    while e > 0 && crimson.text.is_space(s.byte(e - 1)) { e -= 1 }
+    if e == 0 { return }
+    let a: u64 = if s.byte(0) == '\n' { 1 } else { 0 }
+    let f = fence(s, 3)
+    w.brk(2)
+    w.put("$f${language(d, n, 0)}")
+    let at = std.num.min(a, e)
+    while at <= e {
+        let end = std.num.min(s.find_from("\n", at) catch { _ => e }, e)
+        w.text.push("\n")
+        if end == at { w.text.push(w.prefix.trim_end()) } else { w.text.push("${w.prefix}${s[at..end]}") }
+        at = end + 1
+    }
+    w.text.push("\n${w.prefix}$f")
+    w.brk(2)
+}
+
+priv fn list(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32, numbered: bool, mut w: Out, depth: u32) {
+    let k = n.to_u64()
+    let no = std.num.parse_u64(d.attr_or(n, "start", "1").trim()) catch { _ => 1 }
+    if no > 999_999_999 { no = 1 }
+    // A list inside a list stays close to its item
+    let gap: u8 = if inside(d, n, "li") { 1 } else { 2 }
+    w.brk(gap)
+    for i in 0..d.nodes[k].kids.len() {
+        let q = d.nodes[k].kids[i]
+        if gone(d, st, q) || (d.nodes[q.to_u64()].tag.is_empty() && crimson.text.words(d.nodes[q.to_u64()].text).is_empty()) { continue }
+        if d.nodes[q.to_u64()].tag != "li" { walk(d, st, q, mut w, depth + 1); continue }
+        // Nothing to say: no lone marker
+        let before = w.text.len()
+        let mark = if numbered { "$no. " } else { "- " }
+        no += 1
+        let (g, s, fr) = (w.gap, w.space, w.fresh)
+        let old = w.enter(1, mark, if numbered { "         "[..std.num.min(mark.len(), 9)] } else { "  " })
+        let from = w.text.len()
+        if box(d, st, q, 0) is .Some(on) { w.put(if on { "[x]" } else { "[ ]" }); w.space = true }
+        kids(d, st, q, mut w, depth + 1)
+        if w.text.len() == from {
+            w.text = "${w.text[..before]}"
+            w.prefix = move old
+            w.gap = g
+            w.space = s
+            w.fresh = fr
+        } else { w.leave(move old, 1) }
+    }
+    w.brk(gap)
+}
+
+priv fn inside(d: crimson.dom.Doc, n: u32, tag: str) -> bool { d.nodes[n.to_u64()].parent != NONE && d.closest(d.nodes[n.to_u64()].parent, tag) != NONE }
+
+/// The checkbox a task list item begins with.
+priv fn box(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32, depth: u32) -> Option<bool> {
+    let k = n.to_u64()
+    for i in 0..std.num.min(d.nodes[k].kids.len(), 2) {
+        let q = d.nodes[k].kids[i]
+        let t = d.nodes[q.to_u64()].tag
+        if t == "input" && crimson.text.lower(d.attr_or(q, "type", "")) == "checkbox" { return .Some(d.has(q, "checked")) }
+        if depth < 2 && (t == "label" || t == "p") { if box(d, st, q, depth + 1) is .Some(v) { return .Some(v) } }
+    }
+    .None
+}
+
+priv fn rows(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32, mut out: Vec<u32>) {
+    for i in 0..d.nodes[n.to_u64()].kids.len() {
+        let q = d.nodes[n.to_u64()].kids[i]
+        if gone(d, st, q) { continue }
+        match d.nodes[q.to_u64()].tag {
+            "tr" => out.push(q),
+            "thead" | "tbody" | "tfoot" => for j in 0..d.nodes[q.to_u64()].kids.len() {
+                let r = d.nodes[q.to_u64()].kids[j]
+                if d.nodes[r.to_u64()].tag == "tr" && !gone(d, st, r) { out.push(r) }
+            },
+            _ => {}
+        }
+    }
+}
+
+priv fn cells(d: crimson.dom.Doc, st: crimson.style.Styles, r: u32) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for i in 0..d.nodes[r.to_u64()].kids.len() {
+        let q = d.nodes[r.to_u64()].kids[i]
+        let t = d.nodes[q.to_u64()].tag
+        if (t == "td" || t == "th") && !gone(d, st, q) && v.len() < WIDE { v.push(q) }
+    }
+    v
+}
+
+priv fn holds_table(d: crimson.dom.Doc, n: u32, depth: u32) -> bool {
+    if depth > DEEP { return true }
+    for i in 0..d.nodes[n.to_u64()].kids.len() {
+        let q = d.nodes[n.to_u64()].kids[i]
+        if d.nodes[q.to_u64()].tag == "table" || holds_table(d, q, depth + 1) { return true }
+    }
+    false
+}
+
+/// A table of data, not one used to lay the page out.
+priv fn is_data(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32) -> bool {
+    let role = d.attr_or(n, "role", "")
+    if role == "presentation" || role == "none" || holds_table(d, n, 0) { return false }
+    let v: Vec<u32> = []
+    rows(d, st, n, mut v)
+    let wide: u64 = 0
+    let head = false
+    let even = true
+    for i in 0..v.len() {
+        let c = cells(d, st, v[i])
+        if i > 0 && c.len() != wide { even = false }
+        wide = std.num.max(wide, c.len())
+        for j in 0..c.len() { if d.nodes[c[j].to_u64()].tag == "th" { head = true } }
+    }
+    wide >= 2 && (head || (even && v.len() >= 2))
+}
+
+priv fn table(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32, mut w: Out, depth: u32) {
+    for i in 0..d.nodes[n.to_u64()].kids.len() {
+        let q = d.nodes[n.to_u64()].kids[i]
+        if d.nodes[q.to_u64()].tag == "caption" { walk(d, st, q, mut w, depth + 1); w.brk(2) }
+    }
+    let v: Vec<u32> = []
+    rows(d, st, n, mut v)
+    let grid: Vec<Vec<str>> = []
+    let wide: u64 = 0
+    let head = false
+    for i in 0..v.len() {
+        let c = cells(d, st, v[i])
+        let line: Vec<str> = []
+        for j in 0..c.len() {
+            if i == 0 && d.nodes[c[j].to_u64()].tag == "th" { head = true }
+            let q = w.inner()
+            q.cell = true
+            kids(d, st, c[j], mut q, depth + 2)
+            line.push(q.text)
+            let span = std.num.parse_u64(d.attr_or(c[j], "colspan", "1").trim()) catch { _ => 1 }
+            for _ in 1..std.num.max(std.num.min(span, WIDE), 1) { if line.len() < WIDE { line.push("") } }
+        }
+        wide = std.num.max(wide, line.len())
+        if line.len() > 0 { grid.push(move line) }
+    }
+    if grid.is_empty() || wide == 0 { return }
+    w.brk(2)
+    // Markdown wants a header row; without one it stays empty
+    let first: u64 = if head { 1 } else { 0 }
+    w.put(row(if head { grid[0] } else { [] }, wide))
+    let rule = "|"
+    for _ in 0..wide { rule.push(" --- |") }
+    w.text.push("\n${w.prefix}$rule")
+    for i in first..grid.len() { w.text.push("\n${w.prefix}${row(grid[i], wide)}") }
+    w.brk(2)
+}
+
+priv fn row(v: Vec<str>, wide: u64) -> str {
+    let out = "|"
+    for i in 0..wide { if i < v.len() && !v[i].is_empty() { out.push(" ${v[i]} |") } else { out.push("  |") } }
+    out
+}
+
+// ---------------------------------------------------------------- tests
+
+test "signs alone are not content" { assert made("<main><div>+</div><p>a</p><div>×</div><p>é</p></main>", true).ends_with("a\n\né") }
+
+priv fn made(html: str, main: bool) -> str {
+    let d = crimson.html.parse(html)
+    let sh = crimson.css.Sheet {}
+    let imp: Vec<str> = []
+    sh.add_css(".off{display:none} .row{display:flex}", crimson.css.Env { width: 1000.0, height: 600.0 }, mut imp)
+    let st = crimson.style.style_all(mut d, crimson.style.ua_sheet(), sh, crimson.css.State {}, 1000.0, 600.0)
+    let s = render(d, st, "https://a.com/dir/page", main)
+    let i = s.find("\n---\n\n") catch { _ => return s }
+    "${s[i + 6..].trim_end()}"
+}
+
+test "headings, paragraphs and marks" {
+    assert made("<h1>Big <a href='#x'>#</a></h1><p>One <b>bold </b>and <i>slanted</i>,<br>next &lt;tag&gt; a_b *c*</p><p class=off>no</p><script>no</script>", false) == "# Big\n\nOne **bold** and *slanted*,  \nnext \\<tag> a_b \\*c\\*"
+    assert made("<p>1. not a list</p><p># nor a heading</p>", false) == "1\\. not a list\n\n\\# nor a heading"
+}
+
+test "links and images" {
+    assert made("<p>See <a href='../b?q=(1)'>the <b>page</b></a>. <a href='javascript:x()'>run</a> <img src=/i.png alt='A cat'><img src=/d.png></p>", false) == "See [the **page**](https://a.com/b?q=%281%29). run ![A cat](https://a.com/i.png)"
+    assert made("<a href=/n><h3>Title</h3><p>Text</p></a>", false) == "### [Title Text](https://a.com/n)"
+    assert made("<h2>Use<a href='#u' aria-label='Link to Use'></a></h2><h3><a href='/dir/page#v'>Values</a></h3><p>a | b</p>", false) == "## Use\n\n### Values\n\na | b"
+    assert made("<div class=row><a href=/a>A</a><a href=/b>B</a></div>", false) == "[A](https://a.com/a) [B](https://a.com/b)"
+}
+
+test "lists and quotes" {
+    assert made("<ul><li>one<ol start=3><li>x<li>y</ol></li><li> </li><li><p>two</p><p>more</p></li></ul><p>end</p>", false) == "- one\n  3. x\n  4. y\n- two\n\n  more\n\nend"
+    assert made("<blockquote><p>a</p><p>b</p></blockquote><p>c</p>", false) == "> a\n>\n> b\n\nc"
+    assert made("<ul><li><input type=checkbox checked> done</li><li><input type=checkbox> open</li></ul>", false) == "- [x] done\n- [ ] open"
+}
+
+test "code keeps its lines and can't end its own block" {
+    assert made("<pre><code class='language-js'>let a = 1\n\n  b(`x`)\n</code></pre><p>use <code>a`b</code></p>", false) == "```js\nlet a = 1\n\n  b(`x`)\n```\n\nuse ``a`b``"
+    assert made("<pre>```\nx</pre>", false) == "````\n```\nx\n````"
+}
+
+test "tables" {
+    assert made("<table><tr><th>Name<th>Price</tr><tr><td>a|b<td><b>5</b></tr></table>", false) == "| Name | Price |\n| --- | --- |\n| a\\|b | **5** |"
+    assert made("<table><tr><td>a<td>b</tr><tr><td colspan=2>c</tr></table>", false) == "a b\nc"
+}
+
+test "the main content alone" {
+    let nav = "<header>Logo</header><nav><a href=/>Home</a></nav>"
+    assert made("<title>T</title>$nav<main><p>Text</p><aside>ad</aside></main><footer>f</footer>", true) == "# T\n\nText"
+    let long = ""
+    for _ in 0..30 { long.push("<p>Some running text here.</p>") }
+    let s = made("$nav<div><div id=menu><a href=/x>Menu link</a></div><div><h1>Head</h1>$long</div></div>", true)
+    assert s.starts_with("# Head\n\nSome") && !s.contains("Menu") && !s.contains("Logo")
+}
