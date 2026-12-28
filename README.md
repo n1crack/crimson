@@ -2,7 +2,7 @@
 
 A desktop web browser written from scratch in [Blood](https://github.com/anomalyco/blood), with its own HTML, CSS, layout and paint engine. It aims to be fast, light on memory, safe by default, and easy for both people and programs to drive.
 
-Website: [crimson.ozdemir.be](https://crimson.ozdemir.be)
+Website: [n1crack.github.io/crimson](https://n1crack.github.io/crimson/)
 
 ![Crimson showing a Wikipedia article](docs/screenshot.png)
 
