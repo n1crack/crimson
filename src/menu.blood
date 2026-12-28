@@ -1,0 +1,100 @@
+/// Right-click menu and Crimson menu.
+namespace crimson.menu
+
+@derive(Copy, Eq)
+pub enum Act { Line, OpenLink, CopyLink, OpenPic, CopyPic, Back, Forward, Reload, CopyPage, Source, Inspect, Debug, Cut, Copy, Paste, PasteGo, All, Pick, OpenTab, NewTab, CloseTab, CloseOthers, Reopen, Settings, ZoomIn, ZoomOut, ZoomReset, Rail }
+
+pub struct Row { act: Act, label: str, on: bool = true }
+
+pub struct Menu {
+    open: bool = false
+    x: f32 = 0.0
+    y: f32 = 0.0
+    rows: Vec<Row> = []
+    link: str = ""
+    pic: str = ""
+    node: u32 = 0
+}
+
+const W: f32 = 288.0
+
+pub fn Row.height(r: Row) -> f32 { if r.act == .Line { 9.0 } else { 28.0 } }
+
+pub fn Menu.height(m: Menu) -> f32 {
+    let h: f32 = 12.0
+    for i in 0..m.rows.len() { h += m.rows[i].height() }
+    h
+}
+
+/// Opens the menu so that it stays inside the window.
+pub fn Menu.show(mut m: Menu, x: f32, y: f32, w: f32, h: f32) {
+    m.open = true
+    m.x = std.num.max(std.num.min(x, w - W - 4.0), 0.0)
+    m.y = std.num.max(std.num.min(y, h - m.height() - 4.0), 0.0)
+}
+
+/// The row at a point; disabled rows and lines don't count.
+pub fn Menu.at(m: Menu, x: f32, y: f32) -> Option<u64> {
+    if !m.open || x < m.x || x >= m.x + W { return .None }
+    let top = m.y + 6.0
+    for i in 0..m.rows.len() {
+        let h = m.rows[i].height()
+        if y >= top && y < top + h { return if m.rows[i].on && m.rows[i].act != .Line { .Some(i) } else { .None } }
+        top += h
+    }
+    .None
+}
+
+/// "Reload    (F5)" -> ("Reload", "F5"): the shortcut goes on the right of the row.
+pub fn split(label: str) -> (str, str) {
+    let i = label.find("    (") catch { std.NotFound {} => return ("$label", "") }
+    let rest = label[i + 5..]
+    ("${label[..i]}", "${rest[..rest.len() - (if rest.ends_with(")") { 1 } else { 0 })]}")
+}
+
+/// The menu's place in the window including its shadow: (x, y, width, height).
+pub fn Menu.bounds(m: Menu) -> (f32, f32, f32, f32) { (m.x - 6.0, m.y - 4.0, W + 12.0, m.height() + 14.0) }
+
+pub fn Menu.paint(m: Menu, mut c: crimson.paint.Canvas, mut f: crimson.font.Fonts, k0: crimson.look.Look, mx: f32, my: f32) needs { crimson.font.Native } {
+    if !m.open { return }
+    let h = m.height()
+    // Shadow: rings that fade outward, slightly below
+    for k in 0..5 {
+        let g = 5.0 - k.to_f32()
+        c.ring(m.x - g, m.y - g + 2.0, W + 2.0 * g, h + 2.0 * g, 11.0 + g, g, 0x0b000000)
+    }
+    c.round(m.x, m.y, W, h, 11.0, k0.menu)
+    c.ring(m.x, m.y, W, h, 11.0, 1.0, k0.line)
+    let hot = m.at(mx, my) ?? 99
+    let y = m.y + 6.0
+    for i in 0..m.rows.len() {
+        let r = m.rows[i].height()
+        if m.rows[i].act == .Line { c.rect(m.x + 12.0, y + 4.0, W - 24.0, 1.0, k0.line) } else {
+            if i == hot {
+                c.round(m.x + 5.0, y, W - 10.0, r, 7.0, k0.hot)
+                // A piece of line on the left of the row under the pointer
+                c.round(m.x + 5.0, y + 7.0, 3.0, r - 14.0, 1.5, k0.accent)
+            }
+            let (text, keys) = split(m.rows[i].label)
+            let kw = if keys.is_empty() { 0.0 } else { f.width(crimson.font.UI, 12.5, 0.0, keys) }
+            c.set_clip((m.x + 8.0).to_i32(), y.to_i32(), (m.x + W - 22.0 - kw).to_i32(), (y + r).to_i32())
+            let _ = f.draw(mut c, m.x + 16.0, y + 19.0, crimson.font.UI, 14.0, 0.0, if m.rows[i].on { k0.strong } else { k0.faint }, text)
+            c.reset_clip()
+            if kw > 0.0 { let _ = f.draw(mut c, m.x + W - 16.0 - kw, y + 19.0, crimson.font.UI, 12.5, 0.0, if m.rows[i].on { k0.soft } else { k0.faint }, keys) }
+        }
+        y += r
+    }
+}
+
+test "finding a menu row and fitting into the window" {
+    let m = Menu { rows: [Row { act: .Back, label: "Back", on: false }, Row { act: .Line, label: "" }, Row { act: .Reload, label: "Reload" }] }
+    m.show(990.0, 790.0, 1000.0, 800.0)
+    assert m.x + W <= 1000.0 && m.y + m.height() <= 800.0
+    assert m.at(m.x + 5.0, m.y + 10.0) is .None
+    assert (m.at(m.x + 5.0, m.y + 6.0 + 28.0 + 9.0 + 3.0) ?? 9) == 2
+    assert m.at(m.x - 5.0, m.y + 50.0) is .None
+}
+
+test "a menu shortcut is separated from its row" {
+    assert split("Reload    (F5)") == ("Reload", "F5") && split("Back") == ("Back", "") && split("Open in new tab    (Ctrl+click)") == ("Open in new tab", "Ctrl+click")
+}

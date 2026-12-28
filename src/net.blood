@@ -1,0 +1,293 @@
+/// Network workers: requests run in background tasks, the interface doesn't freeze.
+namespace crimson.net
+
+@derive(Copy, Eq)
+pub enum What { Page, Css, Pic, Decode, Font, Js, Xhr, Video }
+
+/// Decode: decodes the image in `data` to at most w x h pixels.
+pub struct Job { gen: u64, what: What, key: u32, url: str, data: Vec<u8> = [], svg: bool = false, w: u32 = 0, h: u32 = 0, post: bool = false, body: str = "",
+    /// Xhr: method, headers ("name:value" lines), the page's origin, and whether to send cookies
+    method: str = "", headers: str = "", origin: str = "", cred: bool = false,
+    /// Js: to be compiled as a module
+    module: bool = false }
+
+pub struct Reply { gen: u64, what: What, key: u32, url: str, asked: str = "", kind: str = "", body: Vec<u8> = [], pic: crimson.paint.Pic = crimson.paint.Pic {}, error: str = "", status: u32 = 0, ms: u64 = 0, size: u64 = 0 }
+
+/// Turns the text of the address bar into a URL; searches if it isn't an address.
+pub fn to_url(raw: str) -> str from {} {
+    let s = raw.trim()
+    if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("crimson:") || s.starts_with("source:") { return "$s" }
+    if s.starts_with("/") { return "file://$s" }
+    if s.starts_with("file:") { return "$s" }
+    let host = s[..(s.find("/") catch { _ => s.len() })]
+    if (host.contains(".") && !s.contains(" ")) || host.starts_with("localhost") { return if host.starts_with("localhost") { "http://$s" } else { "https://$s" } }
+    let u = "https://html.duckduckgo.com/html/?q="
+    std.url.encode_form(mut u, s)
+    u
+}
+
+pub fn resolve(base: str, href: str) -> str from {} {
+    let u = std.url.resolve(base, href.trim()) catch { _ => return "" }
+    u.href()
+}
+
+/// Content of a "data:" address.
+priv fn data_url(url: str) -> Option<(str, Vec<u8>)> {
+    let c = url.find(",") catch { _ => return .None }
+    let head = url[5..std.num.max(c, 5)]
+    let kind = "$head"
+    let body = "${url[c + 1..]}"
+    if head.ends_with(";base64") {
+        let text = ""
+        std.url.decode_component(body, mut text) catch { _ => return .None }
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(text.replace(" ", "")), if text.contains("-") || text.contains("_") { .Url } else { .Standard }) catch { _ => return .None }
+        return .Some((kind, raw))
+    }
+    let text = ""
+    std.url.decode_component(body, mut text) catch { _ => return .None }
+    .Some((kind, std.bytes.of_str(text)))
+}
+
+/// Makes the request and records its time and size. "source:URL" gives the page's raw text.
+pub fn fetch(j: Job) -> Reply needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let t = std.sys.Clock.now()
+    if j.what == .Decode { return decode_job(j) }
+    let r = if j.url.starts_with("source:") {
+        let q = load(Job { gen: j.gen, what: j.what, key: j.key, url: "${j.url[7..]}" })
+        q.kind = crimson.text.lower(q.kind).replace("text/html", "text/plain").replace("application/xhtml+xml", "text/plain")
+        q.url = "source:${q.url}"
+        q.asked = "${j.url}"
+        q
+    } else { load(j) }
+    r.ms = (std.sys.Clock.now() - t) / 1000000
+    r
+}
+
+priv fn load(j: Job) -> Reply needs { http.Client, std.sys.Fs } {
+    let r = Reply { gen: j.gen, what: j.what, key: j.key, url: "${j.url}", asked: "${j.url}" }
+    if j.url.starts_with("data:") {
+        if data_url(j.url) is .Some(d) {
+            r.kind = d.0.clone()
+            r.body = d.1.clone()
+        }
+    } else if j.url.starts_with("file://") {
+        r.body = std.sys.Fs.read(j.url[7..]) catch { _ => {
+            r.error = "Could not read the file"
+            []
+        } }
+        r.kind = "text/html"
+    } else {
+        web(j, mut r)
+    }
+    r.size = r.body.len()
+    if j.what == .Pic && r.error.is_empty() { measure_pic(mut r) }
+    r
+}
+
+/// Origin of an address: "https://site.com:8080"; "null" if it isn't a web address.
+pub fn origin_of(url: str) -> str from {} {
+    if !url.starts_with("http://") && !url.starts_with("https://") { return "null" }
+    let u = std.url.parse(url) catch { _ => return "null" }
+    u.origin()
+}
+
+priv fn simple(m: str) -> bool { m == "GET" || m == "HEAD" || m == "POST" }
+
+priv fn banned(k: str) -> bool { match k { "host" | "cookie" | "origin" | "referer" | "user-agent" | "content-length" | "connection" | "accept-encoding" | "transfer-encoding" | "te" | "upgrade" | "via" | "date" | "expect" | "keep-alive" | "trailer" | "dnt" | "cookie2" | "access-control-request-method" | "access-control-request-headers" => true, _ => false } }
+
+/// Can this header be sent to another origin without a preflight?
+priv fn plain_header(k: str, v: str) -> bool {
+    match k {
+        "accept" | "accept-language" | "content-language" => true,
+        "content-type" => {
+            let t = crimson.text.lower(v)
+            t.starts_with("text/plain") || t.starts_with("application/x-www-form-urlencoded") || t.starts_with("multipart/form-data")
+        }
+        _ => false,
+    }
+}
+
+priv fn allows(resp: http.ClientResponse, origin: str, cred: bool) -> bool {
+    let a = resp.header("access-control-allow-origin") ?? ""
+    if cred { a.trim() == origin && crimson.text.lower(resp.header("access-control-allow-credentials") ?? "") == "true" } else { a.trim() == "*" || a.trim() == origin }
+}
+
+priv fn request(method: str, url: str) -> http.ClientRequest {
+    match method {
+        "POST" => http.ClientRequest.post(url), "PUT" => http.ClientRequest.put(url), "PATCH" => http.ClientRequest.patch(url),
+        "DELETE" => http.ClientRequest.delete(url), "HEAD" => http.ClientRequest.head(url), "OPTIONS" => http.ClientRequest.new(.Options, url), _ => http.ClientRequest.get(url),
+    }
+}
+
+/// Data requested by a script. Another origin's answer reaches the script only if the server allows it.
+priv fn xhr(j: Job, mut r: Reply) needs { http.Client } {
+    if !j.url.starts_with("http://") && !j.url.starts_with("https://") {
+        r.error = "Scripts can request data only from web addresses"
+        return
+    }
+    let same = j.origin != "null" && origin_of(j.url) == j.origin
+    let heads: Vec<(str, str)> = []
+    let extra: Vec<str> = []
+    for line in j.headers.lines() {
+        let c = line.find(":") catch { _ => { continue } }
+        let k = crimson.text.lower(line[..c].trim())
+        let v = "${line[c + 1..].trim()}"
+        // Headers the page can't set
+        if k.starts_with("sec-") || k.starts_with("proxy-") || banned(k) { continue }
+        if !plain_header(k, v) { extra.push(k.clone()) }
+        heads.push((k, v))
+    }
+    let resp = try {
+        if !same && (!extra.is_empty() || !simple(j.method)) {
+            let q = request("OPTIONS", j.url).with_header("Origin", j.origin)?.with_header("Access-Control-Request-Method", j.method)?.with_header("Cookie", "")?
+            if !extra.is_empty() { q = q.with_header("Access-Control-Request-Headers", std.text.join(extra, ","))? }
+            let ok = http.Client.execute(q)?
+            let names = crimson.text.lower(ok.header("access-control-allow-headers") ?? "")
+            let ways = ok.header("access-control-allow-methods") ?? ""
+            let fine = ok.status >= 200 && ok.status < 300 && allows(ok, j.origin, j.cred) && (simple(j.method) || ways.contains(j.method) || (ways.contains("*") && !j.cred))
+            for x in extra { if !names.contains(x) && !(names.contains("*") && !j.cred) { fine = false } }
+            if !fine {
+                r.error = "The server doesn't allow ${j.origin} (CORS preflight)"
+                return
+            }
+        }
+        let q = request(j.method, j.url)
+        if !j.body.is_empty() || j.post { q = q.with_text_body(j.body) }
+        q = q.with_max_response_bytes((if j.what == .Video { 64 } else { 24 }) * 1024 * 1024)
+        q = q.with_header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) Crimson/0.1")?.with_header("Accept", "*/*")?.with_header("Accept-Language", "en-US,en;q=0.9")?
+        for h in heads { q = q.with_header(h.0, h.1)? }
+        if !same || (j.method != "GET" && j.method != "HEAD") { q = q.with_header("Origin", j.origin)? }
+        // Cookies go to another origin only when asked for explicitly
+        if !same && !j.cred { q = q.with_header("Cookie", "")? }
+        http.execute_with_redirects(q, http.RedirectConfig {})?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } => {
+            r.error = "Invalid request header"
+            return
+        }
+        e => {
+            r.error = e.describe()
+            return
+        }
+    }
+    r.url = resp.url.clone()
+    r.status = resp.status.to_u32()
+    r.kind = resp.header("content-type") ?? ""
+    if !(same && origin_of(resp.url) == j.origin) && !allows(resp, j.origin, j.cred) {
+        r.error = "The answer can't be read: the server doesn't allow the origin ${j.origin} (CORS)"
+        return
+    }
+    r.body = resp.bytes().to_vec()
+}
+
+priv fn web(j: Job, mut r: Reply) needs { http.Client } {
+    if j.what == .Xhr {
+        xhr(j, mut r)
+        return
+    }
+    let accept = match j.what { .Font => "font/woff2,font/woff,*/*;q=0.5", .Page => "text/html,application/xhtml+xml,*/*;q=0.8", .Css => "text/css,*/*;q=0.1", .Js | .Xhr | .Video => "*/*", .Pic | .Decode => "image/svg+xml,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5" }
+    let resp = try {
+        let q = if j.post { http.ClientRequest.post(j.url).with_text_body(j.body) } else { http.ClientRequest.get(j.url) }
+        q = q.with_max_response_bytes(24 * 1024 * 1024)
+        q = q.with_header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) Crimson/0.1")?
+        q = q.with_header("Accept", accept)?
+        if j.post { q = q.with_header("Content-Type", "application/x-www-form-urlencoded")? }
+        q = q.with_header("Accept-Language", "en-US,en;q=0.9")?
+        http.execute_with_redirects(q, http.RedirectConfig {})?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } => {
+            r.error = "Invalid address"
+            return
+        }
+        e => {
+            r.error = e.describe()
+            return
+        }
+    }
+    r.url = resp.url.clone()
+    r.status = resp.status.to_u32()
+    r.kind = resp.header("content-type") ?? ""
+    r.body = resp.bytes().to_vec()
+    if j.what != .Page && resp.status >= 400 { r.error = "HTTP ${resp.status}" }
+}
+
+/// Reads the size without decoding the pixels; the compressed data stays inside the image.
+priv fn measure_pic(mut r: Reply) {
+    let data = std.mem.replace(mut r.body, [])
+    let head = crimson.text.decode(data.slice(0, std.num.min(data.len(), 300)), "text/plain; charset=windows-1252")
+    if r.kind.contains("svg") || head.contains("<svg") || (head.contains("<?xml") && !r.kind.contains("html")) {
+        let vp = svg.probe_svg_viewport(data, 0, 0) catch { _ => {
+            r.error = "Could not decode the SVG"
+            return
+        } }
+        let whole = crimson.text.decode(data, "text/plain; charset=utf-8")
+        if whole.contains("<style") { data = std.bytes.of_str(crimson.vector.flatten(whole)) }
+        r.pic = crimson.paint.Pic { w: vp.width.to_u32(), h: vp.height.to_u32(), data: move data, svg: true, loose: crimson.vector.loose(whole) }
+        return
+    }
+    let q = image.inspect(data, image.Caps.default()) catch { _ => {
+        r.error = "Could not decode the image"
+        return
+    } }
+    r.pic = crimson.paint.Pic { w: q.w, h: q.h, data: move data }
+}
+
+priv fn pack(p: Vec<u8>) -> Vec<u32> {
+    let n = p.len() / 4
+    let px: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let k = i * 4
+        px.push((p[k + 3].to_u32() << 24) | (p[k].to_u32() << 16) | (p[k + 1].to_u32() << 8) | p[k + 2].to_u32())
+    }
+    px
+}
+
+/// Decodes an image scaled down to the requested size; doesn't enlarge (except SVG).
+pub fn open_pic(data: Vec<u8>, vector: bool, w: u32, h: u32) -> Option<crimson.paint.Pic> {
+    if vector {
+        let s = svg.render(data, w.to_u64(), h.to_u64()) catch { _ => return .None }
+        return .Some(crimson.paint.Pic { w: 1, h: 1, pw: s.width.to_u32(), ph: s.height.to_u32(), px: pack(s.pixels) })
+    }
+    let caps = image.Caps.default()
+    let q = image.inspect(data, caps) catch { _ => return .None }
+    let img = if data.len() > 2 && data[0] == 0xff && data[1] == 0xd8 {
+        // JPEG can be decoded directly at 1/2, 1/4 or 1/8 size: the intermediate memory shrinks too
+        let scale: u32 = 8
+        while scale > 1 && image.jpeg.scaled_dimension(q.w, scale / 2) >= w && image.jpeg.scaled_dimension(q.h, scale / 2) >= h { scale /= 2 }
+        image.jpeg_decode_with(data, caps, image.JpegOptions { scale }) catch { _ => return .None }
+    } else { image.decode(data, caps) catch { _ => return .None } }
+    if img.w > w || img.h > h {
+        img = image.resize(img, std.num.max(std.num.min(img.w, w), 1), std.num.max(std.num.min(img.h, h), 1)) catch { _ => return .None }
+    }
+    .Some(crimson.paint.Pic { w: q.w, h: q.h, pw: img.w, ph: img.h, px: pack(img.pixels) })
+}
+
+priv fn decode_job(j: Job) -> Reply {
+    let r = Reply { gen: j.gen, what: .Decode, key: j.key, url: "" }
+    if open_pic(j.data, j.svg, j.w, j.h) is .Some(p) { r.pic = p } else { r.error = "Could not decode the image" }
+    r
+}
+
+test "an image is decoded scaled down" {
+    let img = image.Image { w: 64, h: 32, pixels: Vec.filled(64 * 32 * 4, 255) }
+    let data = image.png_encode(img)?
+    if open_pic(data, false, 16, 8) is .Some(p) { assert p.w == 64 && p.pw == 16 && p.ph == 8 && p.px.len() == 128 && p.px[5] == 0xffffffff } else { assert false }
+}
+
+test "text of the address bar" {
+    assert to_url("example.com/a") == "https://example.com/a"
+    assert to_url("http://x.y") == "http://x.y"
+    assert to_url("weather today") == "https://html.duckduckgo.com/html/?q=weather+today"
+    assert to_url("localhost:8080") == "http://localhost:8080"
+    assert resolve("https://a.com/b/c?d", "../e#f") == "https://a.com/e#f"
+}
+
+test "origin" {
+    assert origin_of("https://a.com/b") == origin_of("https://a.com/c?d") && origin_of("http://a.com/") != origin_of("https://a.com/")
+    assert origin_of("https://a.com:444/") != origin_of("https://a.com/") && origin_of("file:///etc/passwd") == "null"
+    assert plain_header("content-type", "text/plain") && !plain_header("content-type", "application/json") && !plain_header("x-a", "1")
+}
+
+test "data address" {
+    if data_url("data:text/plain;base64,SGVsbG8=") is .Some(d) { assert d.1.to_str()? == "Hello" } else { assert false }
+}

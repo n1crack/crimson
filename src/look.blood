@@ -1,0 +1,201 @@
+/// Colors, user settings and the settings page.
+namespace crimson.look
+
+/// Colors of the window interface
+@derive(Copy)
+pub struct Look {
+    /// Ground: the top bar, the tab rail and around the card; `over` when the pointer is on an element of the ground
+    ground: u32 = 0xffe9ebf0
+    over: u32 = 0xffd9dce5
+    /// A surface raised from the ground: the active tab in the wide rail
+    bar: u32 = 0xffffffff
+    line: u32 = 0xffdcdfe6
+    /// Crimson: the line that connects the tabs
+    split: u32 = 0xffc3c7d1
+    /// Address field: at rest and while typing (takes the `menu` color under the pointer)
+    field: u32 = 0xfff4f5f8
+    field_on: u32 = 0xffffffff
+    /// The menu row under the pointer
+    hot: u32 = 0xffeceef3
+    ink: u32 = 0xff3f3f46
+    strong: u32 = 0xff18181b
+    soft: u32 = 0xff71717b
+    faint: u32 = 0xffb9bcc6
+    accent: u32 = 0xffa3122a
+    /// Light tone of the accent color: background of the selection and of a button that is on
+    tint: u32 = 0xfff6dfe3
+    menu: u32 = 0xffffffff
+    border: u32 = 0xffb4b7c2
+}
+
+pub struct Prefs {
+    dark: bool = false
+    accent: u64 = 0
+    /// 0 DuckDuckGo, 1 Google, 2 Bing
+    engine: u64 = 0
+    /// The Crimson start page if empty
+    home: str = ""
+    js: bool = true
+    /// Tracker and ad measurement scripts aren't loaded
+    guard: bool = false
+    /// Percent
+    zoom: u64 = 100
+    /// The system's frame instead of our own title bar
+    system: bool = false
+    motion: bool = true
+    /// Wide tab rail: titles are visible
+    wide: bool = false
+    /// The ground is tinted with the accent color
+    tone: bool = false
+}
+
+const ACCENTS: [u32; 6] = [0xffa3122a, 0xff2563eb, 0xff0f766e, 0xff7c3aed, 0xffc2410c, 0xff3f3f46]
+const NAMES: [str; 6] = ["Crimson", "Blue", "Emerald", "Purple", "Orange", "Graphite"]
+const ENGINES: [str; 3] = ["DuckDuckGo", "Google", "Bing"]
+const SEARCH: [str; 3] = ["https://html.duckduckgo.com/html/", "https://www.google.com/search", "https://www.bing.com/search"]
+
+/// The selected accent color, independent of the theme.
+pub fn Prefs.raw(p: Prefs) -> u32 { ACCENTS[std.num.min(p.accent, 5)] }
+
+pub fn Prefs.look(p: Prefs) -> Look {
+    let a = ACCENTS[std.num.min(p.accent, 5)]
+    let k = if !p.dark { Look { accent: a, tint: crimson.paint.mix(0xffffffff, a, 0.14) } } else {
+        Look { ground: 0xff18181b, over: 0xff2b2b31, bar: 0xff303037, line: 0xff34343b, split: 0xff474750, field: 0xff232327, field_on: 0xff0f0f11, hot: 0xff3a3a43, ink: 0xffd4d4db, strong: 0xfff4f4f5, soft: 0xff9c9ca6, faint: 0xff5c5c66, accent: crimson.paint.mix(a, 0xffffffff, 0.35), tint: crimson.paint.mix(0xff303037, a, 0.55), menu: 0xff26262b, border: 0xff3d3d45 }
+    }
+    if !p.tone { return k }
+    // Tinted ground: surfaces move toward the accent color, text colors stay the same
+    let t: f32 = if p.dark { 0.17 } else { 0.11 }
+    k.ground = crimson.paint.mix(k.ground, a, t)
+    k.over = crimson.paint.mix(k.over, a, t * 1.3)
+    k.field = crimson.paint.mix(k.field, a, t * 0.55)
+    k.split = crimson.paint.mix(k.split, a, t * 1.6)
+    k.border = crimson.paint.mix(k.border, a, t * 1.6)
+    k
+}
+
+pub fn Prefs.search_url(p: Prefs) -> str { "${SEARCH[std.num.min(p.engine, 2)]}" }
+
+/// Text of the address bar: an address, or a search with the selected search engine.
+pub fn Prefs.url(p: Prefs, raw: str) -> str {
+    let u = crimson.net.to_url(raw)
+    let base = "${SEARCH[0]}?q="
+    if p.engine != 0 && u.starts_with(base) && !raw.trim().starts_with("http") { "${p.search_url()}?q=${u[base.len()..]}" } else { u }
+}
+
+/// Applies one setting; an unknown name or value is ignored.
+pub fn Prefs.set(mut p: Prefs, key: str, v: str) -> bool {
+    let yes = v == "1"
+    match key {
+        "dark" => { p.dark = yes }
+        "js" => { p.js = yes }
+        "block" => { p.guard = yes }
+        "frame" => { p.system = yes }
+        "motion" => { p.motion = yes }
+        "rail" => { p.wide = yes }
+        "tint" => { p.tone = yes }
+        "accent" => { p.accent = std.num.min(crimson.text.parse_u32(v, 0).to_u64(), 5) }
+        "search" => { p.engine = std.num.min(crimson.text.parse_u32(v, 0).to_u64(), 2) }
+        "zoom" => { p.zoom = std.num.clamp(crimson.text.parse_u32(v, 100).to_u64(), 50, 300) }
+        "home" => {
+            let t = v.trim()
+            p.home = if t.is_empty() || t.contains("\n") { "" } else { crimson.net.to_url(t) }
+        }
+        _ => return false,
+    }
+    true
+}
+
+pub fn Prefs.load(text: str) -> Prefs {
+    let p = Prefs {}
+    for l in text.lines() {
+        let i = l.find("=") catch { _ => continue }
+        let _ = p.set(l[..i], l[i + 1..])
+    }
+    p
+}
+
+priv fn bit(b: bool) -> str { if b { "1" } else { "0" } }
+
+pub fn Prefs.save(p: Prefs) -> str {
+    "dark=${bit(p.dark)}\naccent=${p.accent}\nsearch=${p.engine}\nhome=${p.home}\njs=${bit(p.js)}\nblock=${bit(p.guard)}\nzoom=${p.zoom}\nframe=${bit(p.system)}\nmotion=${bit(p.motion)}\nrail=${bit(p.wide)}\ntint=${bit(p.tone)}\n"
+}
+
+priv fn hex(c: u32) -> str {
+    let d = "0123456789abcdef"
+    let out = "#"
+    for k in 0..6 {
+        let i = ((c >> (20 - 4 * k.to_u32())) & 15).to_u64()
+        out.push(d[i..i + 1])
+    }
+    out
+}
+
+/// Common colors of the built-in pages.
+pub fn Prefs.vars(p: Prefs) -> str {
+    let l = p.look()
+    let a = hex(ACCENTS[std.num.min(p.accent, 5)])
+    if p.dark { ":root{--bg:#202024;--card:#2a2a2f;--ink:#f4f4f5;--soft:#a1a1aa;--line:#3b3b42;--fill:#303037;--accent:$a;--lit:${hex(l.accent)};--on:#18181b}" } else { ":root{--bg:#fff;--card:#fff;--ink:#18181b;--soft:#71717a;--line:#e3e5ea;--fill:#f3f4f7;--accent:$a;--lit:$a;--on:#fff}" }
+}
+
+/// The Crimson mark in `color`, as an image that can be embedded in a page.
+priv fn mark(color: str) -> str {
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23${color[1..]}' stroke-linejoin='round'%3E%3Cpath stroke-width='3' stroke-linecap='round' d='M17.6 7.4a7.2 7.2 0 1 0 0 9.2'/%3E%3Ccircle cx='12.4' cy='12' r='2.3' fill='%23${color[1..]}' stroke='none'/%3E%3C/svg%3E"
+}
+
+priv fn choice(key: str, v: str, label: str, on: bool) -> str { "<a class='c${if on { " on" } else { "" }}' href='crimson:settings?$key=$v'>$label</a>" }
+
+priv fn toggle(key: str, on: bool) -> str { "<a class='t${if on { " on" } else { "" }}' href='crimson:settings?$key=${bit(!on)}' title='${if on { "Turn off" } else { "Turn on" }}'><b></b></a>" }
+
+priv fn row(title: str, hint: str, right: str) -> str { "<div class=r><div class=l><b>$title</b><span>$hint</span></div><div class=o>$right</div></div>" }
+
+priv fn head(title: str) -> str { "<h2><i></i>$title<u></u></h2>" }
+
+pub fn Prefs.page(p: Prefs) -> str {
+    let colors = ""
+    for i in 0..6 { colors.push("<a class='s${if i == p.accent { " on" } else { "" }}' style='background:${hex(ACCENTS[i])}' title='${NAMES[i]}' href='crimson:settings?accent=$i'></a>") }
+    let engines = ""
+    for i in 0..3 { engines.push(choice("search", "$i", ENGINES[i], i == p.engine)) }
+    let zooms = ""
+    let steps: [u64; 5] = [90, 100, 110, 125, 150]
+    for z in steps { zooms.push(choice("zoom", "$z", "$z%", z == p.zoom)) }
+    let css = "*{box-sizing:border-box}body{font:14.5px sans-serif;margin:0;background:var(--bg);color:var(--ink)}main{width:720px;margin:40px auto 60px}h1{display:flex;align-items:center;font-size:27px;margin:0 0 22px;letter-spacing:-.4px}h1 img{width:30px;height:30px;margin-right:10px}h2{display:flex;align-items:center;font-size:13px;color:var(--soft);font-weight:600;margin:30px 0 10px}h2 i{display:block;width:10px;height:10px;border-radius:5px;border:2px solid var(--lit);margin-right:9px}h2 u{display:block;flex:1;height:2px;background:var(--line);margin-left:12px}.k{background:var(--card);border:1px solid var(--line);border-radius:14px}.r{display:flex;align-items:center;min-height:64px;padding:11px 18px;border-top:1px solid var(--line)}.r:first-child{border-top:0}.l{flex:1;padding-right:20px}.l b{display:block;font-weight:600}.l span{display:block;color:var(--soft);font-size:12.5px;margin-top:3px}.o{display:flex;align-items:center}.g{display:flex;background:var(--fill);border-radius:10px;padding:3px}.c{color:var(--ink);text-decoration:none;font-size:13px;padding:6px 13px;border-radius:8px}.c.on{background:var(--accent);color:#fff}.t{display:block;width:42px;height:24px;border-radius:12px;background:#a1a1aa;padding:3px}.t b{display:block;width:18px;height:18px;border-radius:9px;background:#fff}.t.on{background:var(--accent)}.t.on b{margin-left:18px}.s{display:block;width:24px;height:24px;border-radius:8px;margin-left:11px}.s.on{box-shadow:0 0 0 2px var(--card),0 0 0 4px var(--lit)}form{display:flex}input{width:240px;height:34px;border:1px solid var(--line);background:var(--fill);color:var(--ink);border-radius:9px;padding:0 11px;font-size:13px}button{height:34px;border:0;border-radius:9px;background:var(--accent);color:#fff;padding:0 15px;margin-left:8px;font-size:13px}p{color:var(--soft);font-size:12.5px;margin:22px 4px}"
+    let look = "${row("Theme", "The window and Crimson's own pages", "<div class=g>${choice("dark", "0", "Light", !p.dark)}${choice("dark", "1", "Dark", p.dark)}</div>")}${row("Accent color", NAMES[std.num.min(p.accent, 5)], colors)}${row("Background", "Tints the top bar and tab rail with the accent color", "<div class=g>${choice("tint", "0", "Neutral", !p.tone)}${choice("tint", "1", "Tinted", p.tone)}</div>")}"
+    let frame = "${row("Tab rail", "The narrow rail shows site badges, the wide one also shows titles (Ctrl+B)", "<div class=g>${choice("rail", "0", "Narrow", !p.wide)}${choice("rail", "1", "Wide", p.wide)}</div>")}${row("Crimson window frame", "When off, the system's title bar is used", toggle("frame", p.system).replace("class='t on'", "class='x'").replace("class='t'", "class='t on'").replace("class='x'", "class='t'"))}${row("Animation", "A short transition when tabs open and close", toggle("motion", p.motion))}"
+    let nav = "${row("Search engine", "For searches typed in the address field", "<div class=g>$engines</div>")}${row("Home page", "If empty, the Crimson start page opens", "<form action='crimson:settings'><input name=home value=\"${crimson.page.esc(p.home)}\" placeholder='https://'><button>Save</button></form>")}${row("Zoom", "Applies to newly opened windows", "<div class=g>$zooms</div>")}"
+    "<!doctype html><title>Settings</title><style>${p.vars()}$css</style><main><h1><img src=\"${mark(hex(p.look().accent))}\">Settings</h1>${head("Appearance")}<div class=k>$look</div>${head("Window")}<div class=k>$frame</div>${head("Browsing")}<div class=k>$nav</div>${head("Pages")}<div class=k>${row("JavaScript", "Experimental. Pages open faster without it; applies to new pages", toggle("js", p.js))}${row("Block trackers", "Ad and visitor measurement scripts (Google, Facebook, TikTok etc.) aren't loaded: pages are faster, but sites won't count this visit", toggle("block", p.guard))}</div><p>Crimson's security layer hasn't been audited: don't enter passwords or payment details.</p></main>"
+}
+
+/// Start page: a search field and shortcuts strung on a line.
+const START: str = r#"<title>New tab</title><style>/*colors*/*{box-sizing:border-box}body{font:15px sans-serif;margin:0;background:var(--bg);color:var(--ink)}
+main{width:660px;margin:0 auto;padding-top:104px}h1{display:flex;align-items:center;justify-content:center;font-size:44px;line-height:1;margin:0 0 36px;letter-spacing:-1.2px}h1 img{width:44px;height:44px;margin-right:12px}
+form{display:flex;height:56px;border-radius:16px;background:var(--fill);border:1px solid var(--line);padding:7px;margin:0 0 60px}
+input{flex:1;border:0;background:transparent;font-size:16px;padding:0 15px;height:40px;color:var(--ink)}button{border:0;background:var(--accent);color:#fff;font-size:15px;border-radius:10px;padding:0 22px;height:40px}
+.v{display:flex;align-items:flex-start;padding:0 20px}.v a{display:block;width:88px;text-align:center;color:var(--ink);text-decoration:none;font-size:13px}
+.v i{display:block;width:48px;height:48px;line-height:48px;margin:0 auto 11px;border-radius:15px;color:#fff;font-style:normal;font-size:19px;font-weight:bold}
+.v span{display:block;flex:1;height:2px;background:var(--line);margin:23px -14px 0}
+p{color:var(--soft);font-size:12.5px;margin:64px 0 0;text-align:center}kbd{background:var(--fill);color:var(--soft);padding:3px 7px;border-radius:6px;font:12px sans-serif}</style>
+<main><h1><img src="{im}">Crimson</h1><form action="{search}"><input name=q placeholder="Search the web"><button>Search</button></form>
+<div class=v><a href="https://www.wikipedia.org/"><i style="background:#0369a1">W</i>Wikipedia</a><span></span><a href="https://github.com/n1crack/crimson"><i style="background:#7c3aed">G</i>GitHub</a><span></span><a href="https://news.ycombinator.com/"><i style="background:#b45309">H</i>Hacker News</a><span></span><a href="https://developer.mozilla.org/"><i style="background:#18181b">M</i>MDN</a><span></span><a href="https://example.com/"><i style="background:#0f766e">E</i>Example</a></div>
+<p><kbd>Ctrl T</kbd> new tab &nbsp;&nbsp; <kbd>Ctrl L</kbd> address &nbsp;&nbsp; <kbd>Ctrl B</kbd> tab rail &nbsp;&nbsp; <kbd>F12</kbd> debug panel</p></main>"#
+
+/// The start page with the selected color and search engine.
+pub fn Prefs.start(p: Prefs) -> str { START.replace("/*colors*/", p.vars()).replace("{search}", p.search_url()).replace("{im}", mark(hex(p.look().accent))) }
+
+test "settings: save, read, broken value" {
+    let p = Prefs {}
+    assert p.set("dark", "1") && p.set("accent", "3") && p.set("search", "1") && p.set("home", "example.org") && p.set("js", "0") && p.set("zoom", "9000")
+    assert !p.set("missing", "1")
+    let q = Prefs.load(p.save())
+    assert q.dark && q.accent == 3 && q.engine == 1 && q.home == "https://example.org" && !q.js && q.zoom == 300 && !q.system && q.motion && !q.wide && !q.tone
+    // A file from an older version can be read without the new keys; new ones are kept once added
+    let old = Prefs.load("dark=1\naccent=2\nsearch=0\nhome=\njs=1\nzoom=110\nframe=1\nmotion=0\n")
+    assert old.dark && old.accent == 2 && old.zoom == 110 && old.system && !old.motion && !old.wide && !old.tone
+    assert old.set("rail", "1") && old.set("tint", "1") && Prefs.load(old.save()).wide && Prefs.load(old.save()).tone
+    assert old.look().ground != Prefs { dark: true, accent: 2 }.look().ground && old.look().strong == Prefs { dark: true }.look().strong
+    assert Prefs.load("broken\naccent=99\n=\n").accent == 5
+    assert q.url("blood type") == "https://www.google.com/search?q=blood+type" && q.url("a.com") == "https://a.com"
+    assert hex(0xffa3122a) == "#a3122a"
+    // Built-in pages use the selected color; the search form goes to the selected engine
+    assert q.start().contains(q.search_url()) && q.start().contains("%237c3aed".replace("7c3aed", hex(q.look().accent)[1..])) && !q.start().contains("{im}")
+    assert q.page().contains("crimson:settings?rail=1") && q.page().contains("crimson:settings?tint=1")
+}

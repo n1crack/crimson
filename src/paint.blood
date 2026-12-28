@@ -1,0 +1,519 @@
+/// Software rasterizer: a canvas of 0xAARRGGBB pixels.
+namespace crimson.paint
+
+@derive(Copy)
+pub struct Clip { x0: i32, y0: i32, x1: i32, y1: i32 }
+
+pub struct Canvas { w: i32, h: i32, px: Vec<u32>, clip: Clip, square: u8 = 0
+    /// Limit of partial painting; no clip can go outside it
+    limit: Clip = Clip { x0: 0, y0: 0, x1: 1000000, y1: 1000000 }
+    /// 0: corners of the clip box, 1: the image's own corners
+    mask: [Mask; 2] = [Mask {}, Mask {}]
+    /// If not zero, images are drawn in this color, as coverage only
+    ink: u32 = 0
+    /// Color filter to apply to the image being drawn
+    tint: Option<Tint> = .None
+}
+
+/// Color filter (CSS filter): each row has the r, g, b factors and a constant; 65536 = 1.
+@derive(Copy)
+pub struct Tint { m: [i32; 12] }
+
+/// A color after the filter; opacity is kept.
+pub fn Tint.of(t: Tint, c: u32) -> u32 {
+    let (r, g, b) = (((c >> 16) & 255).to_i64(), ((c >> 8) & 255).to_i64(), (c & 255).to_i64())
+    let out = c & 0xff000000
+    for i in 0..3 {
+        let v = (t.m[i * 4].to_i64() * r + t.m[i * 4 + 1].to_i64() * g + t.m[i * 4 + 2].to_i64() * b + t.m[i * 4 + 3].to_i64() * 255 + 32768) / 65536
+        out |= std.num.min(std.num.max(v, 0), 255).to_u32() << (16 - 8 * i.to_u32())
+    }
+    out
+}
+
+/// Image: original size, compressed data, and pixels that are decoded only near the screen (straight alpha).
+pub struct Pic {
+    w: u32 = 0
+    h: u32 = 0
+    /// Size of the decoded pixels; 0 means the original size
+    pw: u32 = 0
+    ph: u32 = 0
+    px: Vec<u32> = []
+    data: Vec<u8> = []
+    svg: bool = false
+    /// The SVG gives only a ratio: layout decides the width
+    loose: bool = false
+    busy: bool = false
+    broken: bool = false
+}
+
+/// Clip with round corners; off if r is 0.
+@derive(Copy)
+pub struct Mask { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0, r: f32 = 0.0, square: u8 = 0 }
+
+/// Is the row in the corner band of one of the masks?
+priv fn Canvas.curved(c: Canvas, py: i32) -> bool {
+    let y = py.to_f32() + 0.5
+    for i in 0..2 {
+        let m = c.mask[i]
+        if m.r >= 0.8 && (y < m.y + m.r + 1.0 || y > m.y + m.h - m.r - 1.0) { return true }
+    }
+    false
+}
+
+/// The share of a pixel that passes the masks (0..1).
+priv fn Canvas.cover(c: Canvas, px: i32, py: i32) -> f32 {
+    let k: f32 = 1.0
+    for i in 0..2 {
+        let m = c.mask[i]
+        if m.r >= 0.8 { k *= corner(px.to_f32() + 0.5, py.to_f32() + 0.5, m.x, m.y, m.w, m.h, m.r, m.square) }
+    }
+    k
+}
+
+pub fn Canvas.new(w: i32, h: i32) -> Canvas {
+    let ww = std.num.max(w, 1)
+    let hh = std.num.max(h, 1)
+    Canvas { w: ww, h: hh, px: Vec.filled(ww.to_u64() * hh.to_u64(), 0xffffffff), clip: Clip { x0: 0, y0: 0, x1: ww, y1: hh } }
+}
+
+pub fn Canvas.set_clip(mut c: Canvas, x0: i32, y0: i32, x1: i32, y1: i32) {
+    c.clip = Clip { x0: std.num.max(x0, std.num.max(c.limit.x0, 0)), y0: std.num.max(y0, std.num.max(c.limit.y0, 0)), x1: std.num.min(x1, std.num.min(c.w, c.limit.x1)), y1: std.num.min(y1, std.num.min(c.h, c.limit.y1)) }
+}
+
+pub fn Canvas.reset_clip(mut c: Canvas) { c.set_clip(0, 0, c.w, c.h) }
+
+/// `a`: 0..255 coverage
+@overflow(wrap)
+priv fn blend(dst: u32, src: u32, a: u32) -> u32 {
+    if a >= 255 { return 0xff000000 | src }
+    let k = a + (a >> 7)
+    let inv: u32 = 256 - k
+    let rb = (((dst & 0xff00ff) * inv + (src & 0xff00ff) * k) >> 8) & 0xff00ff
+    let g = (((dst & 0xff00) * inv + (src & 0xff00) * k) >> 8) & 0xff00
+    0xff000000 | rb | g
+}
+
+priv fn near(v: f32) -> i32 { v.round().to_i32() }
+
+/// A filled rectangle with its edges snapped to pixels.
+pub fn Canvas.rect(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, color: u32) {
+    if w <= 0.0 || h <= 0.0 || (color >> 24) == 0 { return }
+    let x0 = near(x)
+    let y0 = near(y)
+    let x1 = near(x + w)
+    let y1 = near(y + h)
+    // Thin lines must not disappear
+    if x1 == x0 { x1 = x0 + 1 }
+    if y1 == y0 { y1 = y0 + 1 }
+    c.fill(x0, y0, x1, y1, color)
+}
+
+pub fn Canvas.fill(mut c: Canvas, ax: i32, ay: i32, bx: i32, by: i32, color: u32) {
+    let x0 = std.num.max(ax, c.clip.x0)
+    let y0 = std.num.max(ay, c.clip.y0)
+    let x1 = std.num.min(bx, c.clip.x1)
+    let y1 = std.num.min(by, c.clip.y1)
+    let a = color >> 24
+    if x0 >= x1 || y0 >= y1 || a == 0 { return }
+    let w = c.w.to_u64()
+    for y in y0.to_u64()..y1.to_u64() {
+        let row = y * w
+        if c.curved(y.to_i32()) {
+            for x in x0..x1 {
+                let i = row + x.to_u64()
+                let k = c.cover(x, y.to_i32())
+                c.px[i] = blend(c.px[i], color & 0xffffff, (a.to_f32() * k + 0.5).to_u32())
+            }
+        } else if a == 255 {
+            for i in row + x0.to_u64()..row + x1.to_u64() { c.px[i] = color }
+        } else {
+            for i in row + x0.to_u64()..row + x1.to_u64() { c.px[i] = blend(c.px[i], color & 0xffffff, a) }
+        }
+    }
+}
+
+/// Coverage of a rounded corner (0..1).
+priv fn corner(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, rad: f32, square: u8) -> f32 {
+    let r = if square == 0 { rad } else {
+        let bit: u8 = if py < y + h / 2.0 { if px < x + w / 2.0 { 1 } else { 2 } } else { if px < x + w / 2.0 { 8 } else { 4 } }
+        if (square & bit) != 0 { 0.0 } else { rad }
+    }
+    let dx = std.num.max(std.num.max(x + r - px, px - (x + w - r)), 0.0)
+    let dy = std.num.max(std.num.max(y + r - py, py - (y + h - r)), 0.0)
+    if dx == 0.0 || dy == 0.0 {
+        let e = std.num.min(std.num.min(px - x, x + w - px), std.num.min(py - y, y + h - py)) + 0.5
+        return if e >= 1.0 { 1.0 } else if e <= 0.0 { 0.0 } else { e }
+    }
+    let d = r - (dx * dx + dy * dy).sqrt() + 0.5
+    if d >= 1.0 { 1.0 } else if d <= 0.0 { 0.0 } else { d }
+}
+
+pub fn Canvas.round(mut c: Canvas, rx: f32, ry: f32, rw: f32, rh: f32, rad: f32, color: u32) {
+    if rad < 0.8 {
+        c.rect(rx, ry, rw, rh, color)
+        return
+    }
+    let x = rx.round()
+    let y = ry.round()
+    let w = (rx + rw).round() - x
+    let h = (ry + rh).round() - y
+    if w <= 0.0 || h <= 0.0 { return }
+    let r = std.num.min(rad, std.num.min(w, h) / 2.0)
+    let a = (color >> 24).to_f32()
+    let ri = r.ceil().to_i32() + 1
+    let x0 = x.to_i32()
+    let y0 = y.to_i32()
+    let x1 = x0 + w.to_i32()
+    let y1 = y0 + h.to_i32()
+    if y1 - y0 > 2 * ri { c.fill(x0, y0 + ri, x1, y1 - ri, color) }
+    for py in std.num.max(y0, c.clip.y0)..std.num.max(std.num.min(y1, c.clip.y1), std.num.max(y0, c.clip.y0)) {
+        if y1 - y0 > 2 * ri && py >= y0 + ri && py < y1 - ri { continue }
+        let bent = c.curved(py)
+        for px in std.num.max(x0, c.clip.x0)..std.num.max(std.num.min(x1, c.clip.x1), std.num.max(x0, c.clip.x0)) {
+            let k = corner(px.to_f32() + 0.5, py.to_f32() + 0.5, x, y, w, h, r, c.square)
+            if bent { k *= c.cover(px, py) }
+            if k > 0.0 {
+                let i = py.to_u64() * c.w.to_u64() + px.to_u64()
+                c.px[i] = blend(c.px[i], color & 0xffffff, (a * k + 0.5).to_u32())
+            }
+        }
+    }
+}
+
+/// A blurred outer shadow; the part under the box isn't drawn (so that transparent boxes don't turn gray).
+pub fn Canvas.shadow(mut c: Canvas, bx: f32, by: f32, bw: f32, bh: f32, rad: f32, dx: f32, dy: f32, blur: f32, spread: f32, color: u32) {
+    let x = bx + dx - spread
+    let y = by + dy - spread
+    let w = bw + 2.0 * spread
+    let h = bh + 2.0 * spread
+    if w <= 0.0 || h <= 0.0 || (color >> 24) == 0 { return }
+    let rr = std.num.min(std.num.max(rad + spread, 0.0), std.num.min(w, h) / 2.0)
+    let br = std.num.min(rad, std.num.min(bw, bh) / 2.0)
+    let soft = std.num.max(blur, 0.5)
+    let a = (color >> 24).to_f32()
+    let x0 = std.num.max((x - soft).to_i32() - 1, c.clip.x0)
+    let y0 = std.num.max((y - soft).to_i32() - 1, c.clip.y0)
+    let x1 = std.num.min((x + w + soft).to_i32() + 1, c.clip.x1)
+    let y1 = std.num.min((y + h + soft).to_i32() + 1, c.clip.y1)
+    // The middle region fully covered by the box is skipped
+    let ix0 = (bx + br).to_i32() + 1
+    let ix1 = (bx + bw - br).to_i32() - 1
+    let py = y0
+    while py < y1 {
+        let fy = py.to_f32() + 0.5
+        let inside = fy > by + 1.0 && fy < by + bh - 1.0
+        let px = x0
+        while px < x1 {
+            if inside && px >= ix0 && px < ix1 {
+                px = ix1
+                continue
+            }
+            let fx = px.to_f32() + 0.5
+            // Signed distance to a rounded rectangle
+            let bit: u8 = if fy < y + h / 2.0 { if fx < x + w / 2.0 { 1 } else { 2 } } else { if fx < x + w / 2.0 { 8 } else { 4 } }
+            let r = if (c.square & bit) != 0 { 0.0 } else { rr }
+            let qx = std.f32.abs(fx - x - w / 2.0) - w / 2.0 + r
+            let qy = std.f32.abs(fy - y - h / 2.0) - h / 2.0 + r
+            let ox = std.num.max(qx, 0.0)
+            let oy = std.num.max(qy, 0.0)
+            let dist = (ox * ox + oy * oy).sqrt() + std.num.min(std.num.max(qx, qy), 0.0) - r
+            let t = std.num.min(std.num.max(0.5 - dist / (2.0 * soft), 0.0), 1.0)
+            let k = t * t * (3.0 - 2.0 * t) * (1.0 - corner(fx, fy, bx, by, bw, bh, br, c.square))
+            if k > 0.003 {
+                let i = py.to_u64() * c.w.to_u64() + px.to_u64()
+                c.px[i] = blend(c.px[i], color & 0xffffff, (a * k + 0.5).to_u32())
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+/// A round border of one color and even width.
+pub fn Canvas.ring(mut c: Canvas, rx: f32, ry: f32, rw: f32, rh: f32, rad: f32, t: f32, color: u32) {
+    let x = rx.round()
+    let y = ry.round()
+    let w = (rx + rw).round() - x
+    let h = (ry + rh).round() - y
+    if w <= 0.0 || h <= 0.0 || (color >> 24) == 0 { return }
+    let r = std.num.min(rad, std.num.min(w, h) / 2.0)
+    let a = (color >> 24).to_f32()
+    let band = std.num.max(r, t).ceil().to_i32() + 1
+    let x0 = x.to_i32()
+    let y0 = y.to_i32()
+    let x1 = x0 + w.to_i32()
+    let y1 = y0 + h.to_i32()
+    for py in std.num.max(y0, c.clip.y0)..std.num.max(std.num.min(y1, c.clip.y1), std.num.max(y0, c.clip.y0)) {
+        let mid = py >= y0 + band && py < y1 - band
+        let px = std.num.max(x0, c.clip.x0)
+        let end = std.num.min(x1, c.clip.x1)
+        while px < end {
+            if mid && px >= x0 + band && px < x1 - band {
+                px = x1 - band
+                continue
+            }
+            let fx = px.to_f32() + 0.5
+            let fy = py.to_f32() + 0.5
+            let k = corner(fx, fy, x, y, w, h, r, c.square) - corner(fx, fy, x + t, y + t, w - 2.0 * t, h - 2.0 * t, std.num.max(r - t, 0.0), c.square)
+            if k > 0.0 {
+                let i = py.to_u64() * c.w.to_u64() + px.to_u64()
+                c.px[i] = blend(c.px[i], color & 0xffffff, (a * k + 0.5).to_u32())
+            }
+            px += 1
+        }
+    }
+}
+
+/// A linear gradient between two colors.
+pub fn Canvas.gradient(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, rad: f32, a: u32, b: u32, horizontal: bool) {
+    let len = if horizontal { w } else { h }
+    if len <= 0.0 { return }
+    let keep = c.clip
+    let steps = std.num.min(len.ceil().to_i32(), 4096)
+    for i in 0..steps {
+        let t = i.to_f32() / len
+        let col = mix(a, b, t)
+        if horizontal { c.set_clip(near(x) + i, keep.y0, near(x) + i + 1, keep.y1) } else { c.set_clip(keep.x0, near(y) + i, keep.x1, near(y) + i + 1) }
+        c.clip = Clip { x0: std.num.max(c.clip.x0, keep.x0), y0: std.num.max(c.clip.y0, keep.y0), x1: std.num.min(c.clip.x1, keep.x1), y1: std.num.min(c.clip.y1, keep.y1) }
+        if c.clip.x0 < c.clip.x1 && c.clip.y0 < c.clip.y1 { c.round(x, y, w, h, rad, col) }
+    }
+    c.clip = keep
+}
+
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let out: u32 = 0
+    for k in 0..4 {
+        let sh: u32 = k.to_u32() * 8
+        let p = ((a >> sh) & 255).to_f32()
+        let q = ((b >> sh) & 255).to_f32()
+        out |= std.num.min((p + (q - p) * t + 0.5).to_u32(), 255) << sh
+    }
+    out
+}
+
+/// Draws an 8-bit coverage mask (glyph).
+pub fn Canvas.mask(mut c: Canvas, x: i32, y: i32, w: u32, h: u32, bits: Vec<u8>, at: u64, color: u32) {
+    let x0 = std.num.max(x, c.clip.x0)
+    let y0 = std.num.max(y, c.clip.y0)
+    let x1 = std.num.min(x + w.to_i32(), c.clip.x1)
+    let y1 = std.num.min(y + h.to_i32(), c.clip.y1)
+    if x0 >= x1 || y0 >= y1 { return }
+    let a = color >> 24
+    let n = (x1 - x0).to_u64()
+    for py in y0..y1 {
+        let src = at + (py - y).to_u64() * w.to_u64() + (x0 - x).to_u64()
+        let dst = py.to_u64() * c.w.to_u64() + x0.to_u64()
+        for i in 0..n {
+            let m = bits[src + i].to_u32()
+            if m != 0 { c.px[dst + i] = blend(c.px[dst + i], color & 0xffffff, if a == 255 { m } else { m * a / 255 }) }
+        }
+    }
+}
+
+/// Scales the source rectangle (u0..u1, v0..v1; pixels at original size) to the target. Averages the area when shrinking.
+/// Opacity share of the mask color
+priv fn Canvas.ink_share(c: Canvas) -> f32 { if c.ink == 0 { 1.0 } else { (c.ink >> 24).to_f32() / 255.0 } }
+
+pub fn Canvas.image(mut c: Canvas, p: Pic, x: f32, y: f32, w: f32, h: f32, u0_: f32, v0_: f32, u1_: f32, v1_: f32, opacity: f32) {
+    if p.px.is_empty() || p.w == 0 || p.h == 0 || w < 0.5 || h < 0.5 { return }
+    let ax = near(x)
+    let ay = near(y)
+    let bx = std.num.max(near(x + w), ax + 1)
+    let by = std.num.max(near(y + h), ay + 1)
+    let x0 = std.num.max(ax, c.clip.x0)
+    let y0 = std.num.max(ay, c.clip.y0)
+    let x1 = std.num.min(bx, c.clip.x1)
+    let y1 = std.num.min(by, c.clip.y1)
+    if x0 >= x1 || y0 >= y1 { return }
+    let pw = if p.pw == 0 { p.w } else { p.pw }
+    let ph = if p.ph == 0 { p.h } else { p.ph }
+    let kx = pw.to_f32() / p.w.to_f32()
+    let ky = ph.to_f32() / p.h.to_f32()
+    let u0 = u0_ * kx
+    let u1 = u1_ * kx
+    let v0 = v0_ * ky
+    let v1 = v1_ * ky
+    let sx = (u1 - u0) / (bx - ax).to_f32()
+    let sy = (v1 - v0) / (by - ay).to_f32()
+    let op = (opacity * c.ink_share() * 256.0).to_u32()
+    // At most 4x4 samples per target pixel
+    let nx = std.num.min(std.num.max(sx.ceil().to_u32(), 1), 4)
+    let ny = std.num.min(std.num.max(sy.ceil().to_u32(), 1), 4)
+    let xs: Vec<u32> = []
+    for px in x0..x1 {
+        for k in 0..nx {
+            let u = u0 + ((px - ax).to_f32() + (k.to_f32() + 0.5) / nx.to_f32()) * sx
+            xs.push(std.num.min(u.to_u32(), pw - 1))
+        }
+    }
+    let n = (nx * ny)
+    let (tinted, tint) = if c.tint is .Some(t) { (true, t) } else { (false, Tint { m: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }) }
+    for py in y0..y1 {
+        let dst = py.to_u64() * c.w.to_u64() + x0.to_u64()
+        let rows: [u64; 4] = [0, 0, 0, 0]
+        let bent = c.curved(py)
+        for k in 0..ny.to_u64() {
+            let v = v0 + ((py - ay).to_f32() + (k.to_f32() + 0.5) / ny.to_f32()) * sy
+            rows[k] = std.num.min(v.to_u32(), ph - 1).to_u64() * pw.to_u64()
+        }
+        for i in 0..(x1 - x0).to_u64() {
+            let sa: u32 = 0
+            let sr: u32 = 0
+            let sg: u32 = 0
+            let sb: u32 = 0
+            for a in 0..ny.to_u64() {
+                for b in 0..nx.to_u64() {
+                    let q = p.px[rows[a] + xs[i * nx.to_u64() + b].to_u64()]
+                    let al = q >> 24
+                    sa += al
+                    sr += ((q >> 16) & 255) * al
+                    sg += ((q >> 8) & 255) * al
+                    sb += (q & 255) * al
+                }
+            }
+            if sa == 0 { continue }
+            let col = ((sr / sa) << 16) | ((sg / sa) << 8) | (sb / sa)
+            if tinted { col = tint.of(col) }
+            if c.ink != 0 { col = c.ink & 0xffffff }
+            let cov = ((sa / n) * op) >> 8
+            if bent { cov = (cov.to_f32() * c.cover(x0 + i.to_i32(), py) + 0.5).to_u32() }
+            c.px[dst + i] = blend(c.px[dst + i], col, cov)
+        }
+    }
+}
+
+/// A filled rectangle of size w x h centered at (cx, cy), turned by `a` radians.
+pub fn Canvas.slab(mut c: Canvas, cx: f32, cy: f32, w: f32, h: f32, a: f32, color: u32) {
+    if w <= 0.0 || h <= 0.0 || (color >> 24) == 0 { return }
+    let cs = a.cos()
+    let sn = a.sin()
+    let rx = (std.f32.abs(cs) * w + std.f32.abs(sn) * h) / 2.0 + 1.0
+    let ry = (std.f32.abs(sn) * w + std.f32.abs(cs) * h) / 2.0 + 1.0
+    let x0 = std.num.max((cx - rx).floor().to_i32(), c.clip.x0)
+    let x1 = std.num.min((cx + rx).ceil().to_i32(), c.clip.x1)
+    let y0 = std.num.max((cy - ry).floor().to_i32(), c.clip.y0)
+    let y1 = std.num.min((cy + ry).ceil().to_i32(), c.clip.y1)
+    if x0 >= x1 || y0 >= y1 { return }
+    for py in y0..y1 {
+        let fy = py.to_f32() + 0.5 - cy
+        for px in x0..x1 {
+            let fx = px.to_f32() + 0.5 - cx
+            // Distance to the edge and the box's own thinness decide the coverage
+            let kx = std.num.min(w / 2.0 - std.f32.abs(fx * cs + fy * sn) + 0.5, std.num.min(w, 1.0))
+            let ky = std.num.min(h / 2.0 - std.f32.abs(fy * cs - fx * sn) + 0.5, std.num.min(h, 1.0))
+            if kx <= 0.0 || ky <= 0.0 { continue }
+            let i = py.to_u64() * c.w.to_u64() + px.to_u64()
+            c.px[i] = blend(c.px[i], color & 0xffffff, ((color >> 24).to_f32() * kx * ky * c.cover(px, py) + 0.5).to_u32())
+        }
+    }
+}
+
+/// The whole image in a w x h box centered at (cx, cy), turned by `a` radians; 3x3 samples.
+pub fn Canvas.image_turned(mut c: Canvas, p: Pic, cx: f32, cy: f32, w: f32, h: f32, a: f32, opacity: f32) {
+    if p.px.is_empty() || p.w == 0 || p.h == 0 || w < 0.5 || h < 0.5 { return }
+    let pw = if p.pw == 0 { p.w } else { p.pw }
+    let ph = if p.ph == 0 { p.h } else { p.ph }
+    let cs = a.cos()
+    let sn = a.sin()
+    let rx = (std.f32.abs(cs) * w + std.f32.abs(sn) * h) / 2.0
+    let ry = (std.f32.abs(sn) * w + std.f32.abs(cs) * h) / 2.0
+    let x0 = std.num.max((cx - rx).floor().to_i32(), c.clip.x0)
+    let x1 = std.num.min((cx + rx).ceil().to_i32(), c.clip.x1)
+    let y0 = std.num.max((cy - ry).floor().to_i32(), c.clip.y0)
+    let y1 = std.num.min((cy + ry).ceil().to_i32(), c.clip.y1)
+    if x0 >= x1 || y0 >= y1 { return }
+    let (tinted, tint) = if c.tint is .Some(t) { (true, t) } else { (false, Tint { m: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }) }
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let sa: u32 = 0
+            let sr: u32 = 0
+            let sg: u32 = 0
+            let sb: u32 = 0
+            for k in 0..9 {
+                let fx = px.to_f32() + ((k % 3).to_f32() + 0.5) / 3.0 - cx
+                let fy = py.to_f32() + ((k / 3).to_f32() + 0.5) / 3.0 - cy
+                let u = (fx * cs + fy * sn) / w + 0.5
+                let v = (fy * cs - fx * sn) / h + 0.5
+                if u < 0.0 || v < 0.0 || u >= 1.0 || v >= 1.0 { continue }
+                let q = p.px[std.num.min((v * ph.to_f32()).to_u32(), ph - 1).to_u64() * pw.to_u64() + std.num.min((u * pw.to_f32()).to_u32(), pw - 1).to_u64()]
+                let al = q >> 24
+                sa += al
+                sr += ((q >> 16) & 255) * al
+                sg += ((q >> 8) & 255) * al
+                sb += (q & 255) * al
+            }
+            if sa == 0 { continue }
+            let col = ((sr / sa) << 16) | ((sg / sa) << 8) | (sb / sa)
+            if tinted { col = tint.of(col) }
+            if c.ink != 0 { col = c.ink & 0xffffff }
+            let i = py.to_u64() * c.w.to_u64() + px.to_u64()
+            c.px[i] = blend(c.px[i], col, ((sa / 9).to_f32() * opacity * c.ink_share() * c.cover(px, py) + 0.5).to_u32())
+        }
+    }
+}
+
+/// Triangle (for icons and arrows), 4x vertical sampling.
+pub fn Canvas.line(mut c: Canvas, ax: f32, ay: f32, bx: f32, by: f32, t: f32, color: u32) {
+    let dx = bx - ax
+    let dy = by - ay
+    let len2 = std.num.max(dx * dx + dy * dy, 0.0001)
+    let r = t / 2.0
+    let x0 = std.num.max((std.num.min(ax, bx) - r - 1.0).floor().to_i32(), c.clip.x0)
+    let x1 = std.num.min((std.num.max(ax, bx) + r + 1.0).ceil().to_i32(), c.clip.x1)
+    let y0 = std.num.max((std.num.min(ay, by) - r - 1.0).floor().to_i32(), c.clip.y0)
+    let y1 = std.num.min((std.num.max(ay, by) + r + 1.0).ceil().to_i32(), c.clip.y1)
+    if x0 >= x1 || y0 >= y1 { return }
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let fx = px.to_f32() + 0.5 - ax
+            let fy = py.to_f32() + 0.5 - ay
+            let k = std.num.min(std.num.max((fx * dx + fy * dy) / len2, 0.0), 1.0)
+            let ex = fx - k * dx
+            let ey = fy - k * dy
+            let cov = r - (ex * ex + ey * ey).sqrt() + 0.5
+            if cov > 0.0 {
+                let i = py.to_u64() * c.w.to_u64() + px.to_u64()
+                c.px[i] = blend(c.px[i], color & 0xffffff, ((color >> 24).to_f32() * std.num.min(cov, 1.0)).to_u32())
+            }
+        }
+    }
+}
+
+test "fill, opacity and clip" {
+    let c = Canvas.new(10, 10)
+    c.set_clip(2, 2, 100, 5)
+    c.rect(-5.0, -5.0, 50.0, 50.0, 0xff102030)
+    assert c.px[22] == 0xff102030 && c.px[21] == 0xffffffff && c.px[52] == 0xffffffff
+    c.reset_clip()
+    c.rect(0.0, 9.0, 1.0, 1.0, 0x80000000)
+    assert (c.px[90] & 255) < 130 && (c.px[90] & 255) > 124
+    c.round(-3.0, -3.0, 30.0, 30.0, 8.0, 0xff00ff00)
+    c.ring(-3.0, 2.0, 30.0, 30.0, 8.0, 2.0, 0xff00ff00)
+    c.line(-20.0, -20.0, 30.0, 30.0, 2.0, 0xffff0000)
+}
+
+test "scaling an image averages" {
+    let c = Canvas.new(2, 2)
+    let p = Pic { w: 2, h: 2, px: [0xff000000, 0xffffffff, 0xffffffff, 0xff000000] }
+    c.image(p, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 2.0, 2.0, 1.0)
+    assert (c.px[0] & 255) == 127
+}
+
+test "color filter: inversion and overflow" {
+    let u = 65536
+    let t = Tint { m: [0 - u, 0, 0, u, 0, 0 - u, 0, u, 0, 0, 0 - u, u] }
+    assert t.of(0xff000000) == 0xffffffff && t.of(0x80ff2010) == 0x8000dfef
+    let k = Tint { m: [u * 3, 0, 0, 0, 0, u, 0, 0 - u, 0, 0, u, 0] }
+    assert k.of(0xff808080) == 0xffff0080
+}
+
+test "turned box and image" {
+    let c = Canvas.new(20, 20)
+    c.slab(10.0, 10.0, 12.0, 2.0, 1.5707964, 0xff000000)
+    assert c.px[5 * 20 + 10] == 0xff000000 && c.px[10 * 20 + 5] == 0xffffffff
+    // An image black on top and white below has black on its right after a quarter turn
+    let p = Pic { w: 2, h: 2, px: [0xff000000, 0xff000000, 0xffffffff, 0xffffffff] }
+    let d = Canvas.new(10, 10)
+    d.image_turned(p, 5.0, 5.0, 8.0, 8.0, 1.5707964, 1.0)
+    assert d.px[5 * 10 + 7] == 0xff000000 && d.px[5 * 10 + 2] == 0xffffffff
+}

@@ -1,0 +1,338 @@
+/// X11 window: binds to libX11 directly through Blood FFI (XWayland on WSLg).
+namespace crimson.x11
+
+pub extern service X {
+    fn open_display(@ptr name: Option<[u8]>) -> u64 = "XOpenDisplay";
+    fn default_screen(d: u64) -> i32 = "XDefaultScreen";
+    fn root(d: u64, s: i32) -> u64 = "XRootWindow";
+    fn visual(d: u64, s: i32) -> u64 = "XDefaultVisual";
+    fn depth(d: u64, s: i32) -> i32 = "XDefaultDepth";
+    fn create(d: u64, parent: u64, x: i32, y: i32, w: u32, h: u32, bw: u32, border: u64, bg: u64) -> u64 = "XCreateSimpleWindow";
+    fn select(d: u64, w: u64, mask: i64) -> i32 = "XSelectInput";
+    fn map(d: u64, w: u64) -> i32 = "XMapWindow";
+    fn atom(d: u64, name: std.ffi.CStr, only: i32) -> u64 = "XInternAtom";
+    fn protocols(d: u64, w: u64, @ptr mut atoms: [u64], n: i32) -> i32 = "XSetWMProtocols";
+    fn property(d: u64, w: u64, prop: u64, kind: u64, format: i32, mode: i32, @ptr data: [u8], n: i32) -> i32 = "XChangeProperty";
+    fn gc(d: u64, w: u64, mask: u64, values: u64) -> u64 = "XCreateGC";
+    fn image(d: u64, visual: u64, depth: u32, format: i32, offset: i32, @ptr data: [u32], w: u32, h: u32, pad: i32, stride: i32) -> u64 = "XCreateImage";
+    fn put(d: u64, w: u64, gc: u64, img: u64, sx: i32, sy: i32, dx: i32, dy: i32, w2: u32, h2: u32) -> i32 = "XPutImage";
+    fn pixmap(d: u64, w: u64, wd: u32, h: u32, depth: u32) -> u64 = "XCreatePixmap";
+    fn free_pixmap(d: u64, p: u64) -> i32 = "XFreePixmap";
+    fn copy(d: u64, src: u64, dst: u64, gc: u64, sx: i32, sy: i32, w: u32, h: u32, dx: i32, dy: i32) -> i32 = "XCopyArea";
+    fn attributes(d: u64, w: u64, mask: u64, @ptr v: [u64]) -> i32 = "XChangeWindowAttributes";
+    fn iconify(d: u64, w: u64, s: i32) -> i32 = "XIconifyWindow";
+    fn ungrab(d: u64, time: u64) -> i32 = "XUngrabPointer";
+    fn theme_image(name: std.ffi.CStr, theme: u64, size: i32) -> u64 = "XcursorLibraryLoadImage";
+    fn new_image(w: i32, h: i32) -> u64 = "XcursorImageCreate";
+    fn drop_image(p: u64) = "XcursorImageDestroy";
+    fn image_cursor(d: u64, p: u64) -> u64 = "XcursorImageLoadCursor";
+    fn unmap(d: u64, w: u64) -> i32 = "XUnmapWindow";
+    fn destroy(d: u64, w: u64) -> i32 = "XDestroyWindow";
+    fn sync(d: u64, drop: i32) -> i32 = "XSync";
+    fn close(d: u64) -> i32 = "XCloseDisplay";
+    fn free(p: u64) -> i32 = "XFree";
+    fn pending(d: u64) -> i32 = "XPending";
+    fn next(d: u64, @ptr mut ev: [u64]) -> i32 = "XNextEvent";
+    fn lookup(@ptr mut ev: [u64], @ptr mut buf: [u8], n: i32, @ptr mut sym: [u64], status: u64) -> i32 = "XLookupString";
+    fn number(d: u64) -> i32 = "XConnectionNumber";
+    fn flush(d: u64) -> i32 = "XFlush";
+    fn cursor(d: u64, shape: u32) -> u64 = "XCreateFontCursor";
+    fn define_cursor(d: u64, w: u64, c: u64) -> i32 = "XDefineCursor";
+    fn own(d: u64, sel: u64, w: u64, time: u64) -> i32 = "XSetSelectionOwner";
+    fn convert(d: u64, sel: u64, target: u64, prop: u64, w: u64, time: u64) -> i32 = "XConvertSelection";
+    fn send(d: u64, w: u64, propagate: i32, mask: i64, @ptr ev: [u64]) -> i32 = "XSendEvent";
+    fn read_prop(d: u64, w: u64, prop: u64, off: i64, len: i64, del: i32, want: u64, @ptr mut kind: [u64], @ptr mut format: [i32], @ptr mut n: [u64], @ptr mut left: [u64], @ptr mut data: [u64]) -> i32 = "XGetWindowProperty";
+}
+
+pub enum Event {
+    Key { sym: u64, text: str, ctrl: bool, shift: bool, alt: bool }
+    Press { x: i32, y: i32, rx: i32, ry: i32, button: u32, ctrl: bool, shift: bool }
+    Release { button: u32 }
+    Move { x: i32, y: i32 }
+    Resize { w: i32, h: i32 }
+    /// The text requested from the clipboard arrived
+    Paste { text: str }
+    Expose
+    Close
+    Other
+}
+
+pub struct Window { d: u64, win: u64, gc: u64, visual: u64, depth: u32, wm_delete: u64, title_atom: u64, utf8: u64, cursors: Vec<u64> = [], shape: u8 = 0, back: u64 = 0, back_w: i32 = 0, back_h: i32 = 0, root: u64 = 0, clipboard: u64 = 0, targets: u64 = 0, drop: u64 = 0, clip: str = "" }
+
+priv fn atom(d: u64, name: str) -> u64 needs { X, std.mem.Arena } {
+    let c = std.ffi.CStr.from_str(name) catch { _ => return 0 }
+    X.atom(d, c, 0)
+}
+
+pub fn Window.open(w: u32, h: u32, ground: u32, own: bool) -> Option<Window> needs { X, std.Unsafe } {
+    let d = X.open_display(.None)
+    if d == 0 { return .None }
+    let s = X.default_screen(d)
+    let win = X.create(d, X.root(d, s), 0, 0, w, h, 0, 0, ground.to_u64() & 0xffffff)
+    // CWBitGravity = NorthWest: on a size change the server doesn't clear the old picture, no flicker
+    let attrs: Vec<u64> = Vec.filled(16, 0)
+    attrs[4] = 1
+    let _ = X.attributes(d, win, 16, attrs)
+    // KeyPress | ButtonPress | ButtonRelease | PointerMotion | Exposure | StructureNotify
+    let _ = X.select(d, win, 0x2804d)
+    let out = Window { d, win, gc: X.gc(d, win, 0, 0), visual: X.visual(d, s), depth: X.depth(d, s).to_u32(), wm_delete: 0, title_atom: 0, utf8: 0, root: X.root(d, s) }
+    // Order of Style.pointer: arrow, hand, text, arrow, move, forbidden, cross, horizontal, vertical, wait, help, grab
+    // window corners at the end: top left, top right, bottom left, bottom right
+    let shapes: [u32; 16] = [68, 60, 152, 68, 52, 88, 34, 108, 116, 150, 92, 58, 134, 136, 12, 14]
+    let names: [str; 16] = ["left_ptr", "hand2", "xterm", "left_ptr", "fleur", "not-allowed", "crosshair", "ew-resize", "ns-resize", "watch", "help", "grab", "nw-resize", "ne-resize", "sw-resize", "se-resize"]
+    for i in 0..16 {
+        let c = themed(d, names[i], i.to_i32())
+        out.cursors.push(if c != 0 { c } else { X.cursor(d, shapes[i]) })
+    }
+    provide { std.mem.Arena } {
+        out.wm_delete = atom(d, "WM_DELETE_WINDOW")
+        out.title_atom = atom(d, "_NET_WM_NAME")
+        out.utf8 = atom(d, "UTF8_STRING")
+        out.clipboard = atom(d, "CLIPBOARD")
+        out.targets = atom(d, "TARGETS")
+        out.drop = atom(d, "CRIMSON_PANO")
+    }
+    let list: Vec<u64> = [out.wm_delete]
+    let _ = X.protocols(d, win, mut list, 1)
+    // Unless one is set, WSLg may show no cursor at all
+    let _ = X.define_cursor(d, win, out.cursors[0])
+    if own { out.frame(false) }
+    let _ = X.map(d, win)
+    .Some(out)
+}
+
+/// Puts the theme's cursor on a canvas of a different size for each shape: WSLg's window manager
+/// always passes on a new cursor when its size changes, but may miss one of the same size.
+priv fn themed(d: u64, name: str, i: i32) -> u64 needs { X, std.Unsafe } {
+    let p: u64 = 0
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(name) catch { _ => return 0 }
+        p = X.theme_image(c, 0, 24)
+    }
+    if p == 0 { return 0 }
+    // struct XcursorImage { u32 version, size, width, height, xhot, yhot, delay; u32 *pixels }
+    let f = std.ffi.Ptr.from_raw<u32>(p)
+    let (w, h, hx, hy) = (f.read_at(2).to_i32(), f.read_at(3).to_i32(), f.read_at(4), f.read_at(5))
+    let from = std.ffi.Ptr.from_raw<u64>(p + 32).read()
+    let side = std.num.max(std.num.max(w, h), 32) + i
+    let q = X.new_image(side, side)
+    if q == 0 {
+        X.drop_image(p)
+        return 0
+    }
+    std.ffi.MutPtr.from_raw<u32>(q + 16).write(hx)
+    std.ffi.MutPtr.from_raw<u32>(q + 20).write(hy)
+    let to = std.ffi.Ptr.from_raw<u64>(q + 32).read()
+    for y in 0..side { for x in 0..side {
+        let v = if x < w && y < h { std.ffi.Ptr.from_raw<u32>(from + 4 * (y * w + x).to_u64()).read() } else { 0 }
+        std.ffi.MutPtr.from_raw<u32>(to + 4 * (y * side + x).to_u64()).write(v)
+    } }
+    let c = X.image_cursor(d, q)
+    X.drop_image(p)
+    X.drop_image(q)
+    c
+}
+
+/// Removes the window in order: no ownerless frame is left in the window manager.
+pub fn Window.close(w: Window) needs { X } {
+    let _ = X.unmap(w.d, w.win)
+    let _ = X.sync(w.d, 0)
+    let _ = X.destroy(w.d, w.win)
+    let _ = X.sync(w.d, 0)
+    let _ = X.close(w.d)
+}
+
+/// Turns the system's window frame on or off (_MOTIF_WM_HINTS).
+pub fn Window.frame(w: Window, on: bool) needs { X } {
+    let b: Vec<u8> = Vec.filled(40, 0)
+    b[0] = 2
+    b[16] = if on { 1 } else { 0 }
+    provide { std.mem.Arena } {
+        let a = atom(w.d, "_MOTIF_WM_HINTS")
+        let _ = X.property(w.d, w.win, a, a, 32, 0, b, 5)
+    }
+    let _ = X.flush(w.d)
+}
+
+priv fn Window.ask(w: Window, name: str, v: [u64; 5]) needs { X } {
+    let e: Vec<u64> = Vec.filled(24, 0)
+    provide { std.mem.Arena } {
+        e[0] = 33
+        e[4] = w.win
+        e[5] = atom(w.d, name)
+        e[6] = 32
+        for i in 0..5 { e[7 + i] = v[i] }
+        // SubstructureRedirect | SubstructureNotify
+        let _ = X.send(w.d, w.root, 0, 0x180000, e)
+    }
+    let _ = X.flush(w.d)
+}
+
+/// With the mouse held, moves the window (8) or resizes it from an edge (0..7: clockwise from top left).
+pub fn Window.grab(w: Window, dir: u64, x: i32, y: i32) needs { X } {
+    let _ = X.ungrab(w.d, 0)
+    w.ask("_NET_WM_MOVERESIZE", [word(x), word(y), dir, 1, 1])
+}
+
+pub fn Window.minimize(w: Window) needs { X } {
+    let _ = X.iconify(w.d, w.win, X.default_screen(w.d))
+    let _ = X.flush(w.d)
+}
+
+/// Switches between maximized and the previous size.
+pub fn Window.toggle_max(w: Window) needs { X } {
+    let (v, h): (u64, u64) = (0, 0)
+    provide { std.mem.Arena } {
+        v = atom(w.d, "_NET_WM_STATE_MAXIMIZED_VERT")
+        h = atom(w.d, "_NET_WM_STATE_MAXIMIZED_HORZ")
+    }
+    w.ask("_NET_WM_STATE", [2, v, h, 1, 0])
+}
+
+pub fn Window.title(w: Window, s: str) needs { X } {
+    let b = std.bytes.of_str(s)
+    let _ = X.property(w.d, w.win, w.title_atom, w.utf8, 8, 0, b, b.len().to_i32())
+    let _ = X.flush(w.d)
+}
+
+/// The cursor with a Style.pointer number.
+pub fn Window.point(mut w: Window, shape: u8) needs { X } {
+    if w.shape == shape { return }
+    w.shape = shape
+    let _ = X.define_cursor(w.d, w.win, w.cursors[std.num.min(shape.to_u64(), w.cursors.len() - 1)])
+    let _ = X.flush(w.d)
+}
+
+/// Writes the frame to a surface in memory first, then moves it to the window in one step: no half frames.
+pub fn Window.show(mut w: Window, c: crimson.paint.Canvas, area: Option<crimson.film.Spot>) needs { X } {
+    let img = X.image(w.d, w.visual, w.depth, 2, 0, c.px, c.w.to_u32(), c.h.to_u32(), 32, 0)
+    if img == 0 { return }
+    let part = area
+    if w.back == 0 || w.back_w != c.w || w.back_h != c.h {
+        if w.back != 0 { let _ = X.free_pixmap(w.d, w.back) }
+        w.back = X.pixmap(w.d, w.win, c.w.to_u32(), c.h.to_u32(), w.depth)
+        w.back_w = c.w
+        w.back_h = c.h
+        part = .None
+    }
+    let r = part ?? crimson.film.Spot { x0: 0, y0: 0, x1: c.w, y1: c.h }
+    let (x, y) = (r.x0, r.y0)
+    let (pw, ph) = (std.num.max(r.x1 - x, 1).to_u32(), std.num.max(r.y1 - y, 1).to_u32())
+    let _ = X.put(w.d, w.back, w.gc, img, x, y, x, y, pw, ph)
+    // The pixel memory is ours: only the XImage structure is released
+    let _ = X.free(img)
+    let _ = X.copy(w.d, w.back, w.win, w.gc, x, y, pw, ph, x, y)
+    let _ = X.flush(w.d)
+}
+
+/// Waits without using the processor until a window event, an agent message or the time limit.
+pub fn Window.rest(w: Window, agent: bool, ms: i32) needs { X, crimson.sys.Libc } {
+    if X.pending(w.d) == 0 { crimson.sys.wait(X.number(w.d), agent, ms) }
+}
+
+/// Puts text on the system clipboard.
+pub fn Window.set_clip_text(mut w: Window, s: str) needs { X } {
+    w.clip = "$s"
+    let _ = X.own(w.d, w.clipboard, w.win, 0)
+    let _ = X.flush(w.d)
+}
+
+/// Asks for the clipboard's text; the answer comes as `Event.Paste`.
+pub fn Window.ask_paste(w: Window) needs { X } {
+    let _ = X.convert(w.d, w.clipboard, w.utf8, w.drop, w.win, 0)
+    let _ = X.flush(w.d)
+}
+
+/// Another application asked for our clipboard.
+priv fn Window.serve(w: Window, e: Vec<u64>) needs { X } {
+    let prop = if e[8] == 0 { e[7] } else { e[8] }
+    let ok = true
+    if e[7] == w.targets {
+        // A list of atoms is given in 32-bit format, with 8-byte items in memory
+        let b: Vec<u8> = []
+        for a in [w.targets, w.utf8] { for k in 0..8 { b.push(((a >> (8 * k.to_u32())) & 255).to_u8()) } }
+        let _ = X.property(w.d, e[5], prop, 4, 32, 0, b, 2)
+    } else if e[7] == w.utf8 || e[7] == 31 {
+        let b = std.bytes.of_str(w.clip)
+        let _ = X.property(w.d, e[5], prop, e[7], 8, 0, b, b.len().to_i32())
+    } else { ok = false }
+    let r: Vec<u64> = Vec.filled(24, 0)
+    r[0] = 31
+    r[3] = e[3]
+    r[4] = e[5]
+    r[5] = e[6]
+    r[6] = e[7]
+    r[7] = if ok { prop } else { 0 }
+    r[8] = e[9]
+    let _ = X.send(w.d, e[5], 0, 0, r)
+    let _ = X.flush(w.d)
+}
+
+priv fn Window.pasted(w: Window, prop: u64) -> str needs { X, std.Unsafe } {
+    if prop == 0 { return "" }
+    let kind: Vec<u64> = [0]
+    let format: Vec<i32> = [0]
+    let n: Vec<u64> = [0]
+    let left: Vec<u64> = [0]
+    let data: Vec<u64> = [0]
+    // At most 64 KB: more than enough for an address bar
+    if X.read_prop(w.d, w.win, prop, 0, 16384, 1, 0, mut kind, mut format, mut n, mut left, mut data) != 0 || data[0] == 0 { return "" }
+    let b: Vec<u8> = []
+    if format[0] == 8 { for i in 0..n[0] { b.push(std.ffi.Ptr.from_raw<u8>(data[0] + i).read()) } }
+    let _ = X.free(data[0])
+    crimson.text.decode(b, "text/plain; charset=utf-8")
+}
+
+/// A signed 32-bit part (positions are negative on a screen to the left)
+priv fn signed(v: u64) -> i32 { (if v >= 0x80000000 { v.to_i64() - 0x100000000 } else { v.to_i64() }).to_i32() }
+priv fn lo(v: u64) -> i32 { signed(v & 0xffffffff) }
+priv fn hi(v: u64) -> i32 { signed(v >> 32) }
+priv fn word(v: i32) -> u64 { ((v.to_i64() + 0x100000000) & 0xffffffff).to_u64() }
+
+/// `.None` if no event is waiting.
+pub fn Window.poll(w: Window) -> Option<Event> needs { X, std.Unsafe } {
+    if X.pending(w.d) == 0 { return .None }
+    let e: Vec<u64> = Vec.filled(24, 0)
+    let _ = X.next(w.d, mut e)
+    .Some(match lo(e[0]) {
+        2 => {
+            let state = lo(e[10])
+            let buf: Vec<u8> = Vec.filled(32, 0)
+            let sym: Vec<u64> = [0]
+            let _ = X.lookup(mut e, mut buf, 31, mut sym, 0)
+            .Key { sym: sym[0], text: key_text(sym[0]), ctrl: (state & 4) != 0, shift: (state & 1) != 0, alt: (state & 8) != 0 }
+        }
+        4 => .Press { x: lo(e[8]), y: hi(e[8]), rx: lo(e[9]), ry: hi(e[9]), button: hi(e[10]).to_u32(), ctrl: (lo(e[10]) & 4) != 0, shift: (lo(e[10]) & 1) != 0 },
+        5 => .Release { button: hi(e[10]).to_u32() },
+        6 => .Move { x: lo(e[8]), y: hi(e[8]) },
+        12 => .Expose,
+        30 => {
+            w.serve(e)
+            .Other
+        }
+        31 => .Paste { text: w.pasted(e[7]) },
+        22 => .Resize { w: lo(e[7]), h: hi(e[7]) },
+        33 => if e[7] == w.wm_delete { .Close } else { .Other },
+        _ => .Other,
+    })
+}
+
+/// Text from a key symbol: Latin-1, Turkish (Latin-5 symbols) and direct Unicode symbols.
+priv fn key_text(sym: u64) -> str {
+    let c: u32 = if (sym >= 0x20 && sym < 0x7f) || (sym >= 0xa0 && sym <= 0xff) { sym.to_u32() } else if sym >= 0x1000100 && sym <= 0x110ffff { (sym - 0x1000000).to_u32() } else {
+        match sym {
+            0x2ab => 0x11e, 0x2bb => 0x11f, 0x2a9 => 0x130, 0x2b9 => 0x131, 0x1aa => 0x15e, 0x1ba => 0x15f, 0x20ac => 0x20ac,
+            0xffaa => '*', 0xffab => '+', 0xffad => '-', 0xffae => '.', 0xffaf => '/',
+            _ => if sym >= 0xffb0 && sym <= 0xffb9 { (sym - 0xffb0).to_u32() + 48 } else { 0 },
+        }
+    }
+    let out = ""
+    if c != 0 { std.text.push_scalar(mut out, c) }
+    out
+}
+
+test "negative positions" { assert lo(word(-1766)) == -1766 && hi(word(-5) << 32) == -5 && lo(word(12)) == 12 }
+
+test "Turkish key symbols" {
+    assert key_text(0x2b9) == "ı" && key_text(0x1ba) == "ş" && key_text(0xfc) == "ü" && key_text(0x100011f) == "ğ" && key_text('a') == "a" && key_text(0xff0d) == ""
+}

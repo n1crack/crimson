@@ -1,0 +1,3140 @@
+/// Layout: DOM + computed style -> paint list.
+/// Boxes are first laid out at a temporary place; if needed, the paint items they made are shifted together.
+namespace crimson.layout
+
+@derive(Copy, Eq)
+pub enum Kind { Rect, Border, Text, Image, Hit, Bullet, Check, Shadow, Caret }
+
+pub struct Item {
+    kind: Kind
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    node: u32
+    color: u32 = 0
+    color2: u32 = 0
+    horizontal: bool = false
+    radius: f32 = 0.0
+    square: u8 = 0
+    text: str = ""
+    face: u32 = 0
+    size: f32 = 0.0
+    spacing: f32 = 0.0
+    /// Text: baseline; Bullet: kind
+    base: f32 = 0.0
+    deco: u8 = 0
+    pic: u32 = 0xffffffff
+    fit: u8 = 0
+    tile: bool = false
+    px: f32 = 0.0
+    py: f32 = 0.0
+    /// Border widths; Image: background-size width and height (0 is its own size)
+    bw: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    bc: [u32; 4] = [0, 0, 0, 0]
+    /// Rotation around its own center (radians)
+    turn: f32 = 0.0
+    z: i32 = 0
+    clip: u32 = 0
+    fixed: bool = false
+    opacity: f32 = 1.0
+    /// The image's color filter: index in Out.tints + 1
+    tint: u32 = 0
+    /// For measuring only: reported to scripts, then dropped
+    probe: bool = false
+    /// Scroll indicator inside a box
+    bar: bool = false
+}
+
+@derive(Copy)
+pub struct ClipBox { x: f32, y: f32, w: f32, h: f32, parent: u32, fixed: bool = false, radius: f32 = 0.0, square: u8 = 0, node: u32 = 0xffffffff }
+
+@derive(Copy)
+priv struct FloatBox { left: bool, x: f32, y: f32, w: f32, h: f32 }
+
+@derive(Copy)
+pub struct Size { w: f32 = 0.0, h: f32 = 0.0 }
+
+@derive(Copy)
+priv struct Mark { items: u64, clips: u64, pend: u64 }
+
+/// An absolutely positioned box waiting for its containing block, and its place in the flow.
+@derive(Copy)
+priv struct Pend { node: u32, x: f32, y: f32 }
+
+/// The padding box of a positioned inline element on one line.
+@derive(Copy)
+priv struct Frag { node: u32, x0: f32, y0: f32, x1: f32, y1: f32 }
+
+/// Read-only input of the layout.
+pub struct Input {
+    doc: crimson.dom.Doc = crimson.dom.Doc {}
+    styles: crimson.style.Styles = crimson.style.Styles {}
+    pics: Vec<crimson.paint.Pic> = []
+    /// node*2 -> image; node*2+1 -> background image
+    pic_of: Map<u64, u32> = Map.new()
+    /// Videos the user started or stopped
+    plays: Map<u32, bool> = Map.new()
+    focus: u32 = 0xffffffff
+    /// Byte position of the caret in the focused field
+    caret: u64 = 0
+    /// Fixed end of the selection in the field
+    mark: u64 = 0
+    vw: f32 = 1000.0
+    vh: f32 = 800.0
+    /// Boxes scrolled inside: node -> offset
+    rolls: Map<u32, f32> = Map.new()
+    /// Write the place of every box as a Hit item (for the comparison tool)
+    trace: bool = false
+    /// --trace output: measuring boxes stay even after they are reported to scripts
+    probes: bool = false
+    /// No doctype: quirks mode line heights
+    quirks: bool = false
+}
+
+pub struct Out {
+    items: Vec<Item> = []
+    clips: Vec<ClipBox> = []
+    tints: Vec<crimson.paint.Tint> = []
+    clip: u32 = 0
+    floats: Vec<FloatBox> = []
+    pend: Vec<Pend> = []
+    frags: Vec<Frag> = []
+    /// Scrollable boxes whose content is taller than they are: node -> largest offset
+    rolls: Map<u32, f32> = Map.new()
+    /// (node, width) -> measured height
+    heights: Map<u64, f32> = Map.new()
+    pref: Vec<Size> = []
+    width: f32 = 0.0
+    height: f32 = 0.0
+    depth: u32 = 0
+    /// Height of the container, for percentage heights of inline boxes
+    room_h: f32 = -1.0
+    /// For id anchors: node -> y
+    tops: Map<u32, f32> = Map.new()
+}
+
+const ZERO: f32 = 0.0
+const HUGE: f32 = 1000000.0
+
+priv fn Out.mark(o: Out) -> Mark { Mark { items: o.items.len(), clips: o.clips.len(), pend: o.pend.len() } }
+
+priv fn Out.reset(mut o: Out, m: Mark) {
+    o.items.truncate(m.items)
+    o.clips.truncate(m.clips)
+    o.pend.truncate(m.pend)
+}
+
+priv fn Out.shift(mut o: Out, m: Mark, dx: f32, dy: f32) {
+    let e = o.mark()
+    o.shift_range(m, e, dx, dy)
+}
+
+/// transform: scale(k): enlarges items around (cx, cy).
+priv fn Out.scale(mut o: Out, m: Mark, cx: f32, cy: f32, k: f32) {
+    for i in m.items..o.items.len() {
+        o.items[i].x = cx + (o.items[i].x - cx) * k
+        o.items[i].y = cy + (o.items[i].y - cy) * k
+        o.items[i].base = cy + (o.items[i].base - cy) * k
+        o.items[i].w *= k
+        o.items[i].h *= k
+        o.items[i].size *= k
+        o.items[i].spacing *= k
+        o.items[i].radius *= k
+        for q in 0..4 { o.items[i].bw[q] *= k }
+    }
+    for i in m.clips..o.clips.len() {
+        o.clips[i].x = cx + (o.clips[i].x - cx) * k
+        o.clips[i].y = cy + (o.clips[i].y - cy) * k
+        o.clips[i].w *= k
+        o.clips[i].h *= k
+        o.clips[i].radius *= k
+    }
+}
+
+/// transform: rotate(): boxes turn around (cx, cy). Text only moves.
+priv fn Out.turn(mut o: Out, m: Mark, cx: f32, cy: f32, a: f32) {
+    let cs = a.cos()
+    let sn = a.sin()
+    let quarter = (a / 1.5707964).round()
+    let q = quarter.to_i32()
+    let square = std.f32.abs(a - quarter * 1.5707964) < 0.001
+    if square && q % 4 == 0 { return }
+    for i in m.items..o.items.len() {
+        let it = o.items[i].clone()
+        let mx = it.x + it.w / 2.0 - cx
+        let my = it.y + it.h / 2.0 - cy
+        let nx = cx + mx * cs - my * sn - it.w / 2.0
+        let ny = cy + mx * sn + my * cs - it.h / 2.0
+        o.items[i].base += ny - it.y
+        o.items[i].x = nx
+        o.items[i].y = ny
+        if it.kind == .Text { continue }
+        if !square || it.kind == .Image {
+            o.items[i].turn += a
+            continue
+        }
+        // Quarter turns stay upright: the sides swap
+        let n = ((q % 4 + 4) % 4).to_u64()
+        for k in 0..4 {
+            o.items[i].bw[(k + n) % 4] = it.bw[k]
+            o.items[i].bc[(k + n) % 4] = it.bc[k]
+        }
+        if n != 2 {
+            o.items[i].x = nx + (it.w - it.h) / 2.0
+            o.items[i].y = ny + (it.h - it.w) / 2.0
+            o.items[i].w = it.h
+            o.items[i].h = it.w
+        }
+    }
+    for i in m.clips..o.clips.len() {
+        // The clip box encloses the turned box
+        let b = o.clips[i]
+        let mx = b.x + b.w / 2.0 - cx
+        let my = b.y + b.h / 2.0 - cy
+        let w = std.f32.abs(cs) * b.w + std.f32.abs(sn) * b.h
+        let h = std.f32.abs(sn) * b.w + std.f32.abs(cs) * b.h
+        o.clips[i].x = cx + mx * cs - my * sn - w / 2.0
+        o.clips[i].y = cy + mx * sn + my * cs - h / 2.0
+        o.clips[i].w = w
+        o.clips[i].h = h
+    }
+}
+
+priv fn Out.shift_range(mut o: Out, m: Mark, e: Mark, dx: f32, dy: f32) {
+    if dx == 0.0 && dy == 0.0 { return }
+    // Boxes fixed to the window don't move with their container
+    for i in m.items..e.items {
+        if o.items[i].fixed { continue }
+        o.items[i].x += dx
+        o.items[i].y += dy
+        o.items[i].base += dy
+    }
+    for i in m.clips..e.clips {
+        if o.clips[i].fixed { continue }
+        o.clips[i].x += dx
+        o.clips[i].y += dy
+    }
+    for i in m.pend..e.pend {
+        o.pend[i].x += dx
+        o.pend[i].y += dy
+    }
+}
+
+priv fn Out.push(mut o: Out, move it: Item) {
+    it.clip = o.clip
+    o.items.push(move it)
+}
+
+/// Sorts the range by z order and reduces it to a single layer.
+priv fn Out.stack(mut o: Out, from: u64, z: i32) {
+    let mixed = false
+    for i in from..o.items.len() { if o.items[i].z != 0 { mixed = true } }
+    if mixed { o.sort_from(from) }
+    for i in from..o.items.len() { o.items[i].z = z }
+}
+
+priv fn Out.sort_from(mut o: Out, from: u64) {
+    let tail: Vec<Item> = []
+    while o.items.len() > from {
+        let x = o.items.pop() catch { _ => break }
+        tail.push(move x)
+    }
+    let order: Vec<(i32, u64)> = []
+    let n = tail.len()
+    for i in 0..n { order.push((tail[n - 1 - i].z, i)) }
+    order.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let slots: Vec<Option<Item>> = []
+    while (try tail.pop()).ok() is .Some(x) { slots.push(.Some(x)) }
+    for q in order {
+        let k = q.1
+        let got = std.mem.replace(mut slots[k], .None)
+        if got is .Some(it) { o.items.push(it) }
+    }
+}
+
+
+// ---------------------------------------------------------------- helpers
+
+priv fn sty(c: Input, n: u32) -> view crimson.style.Style { c.styles.list[n.to_u64()] }
+priv fn is_text(c: Input, n: u32) -> bool { c.doc.nodes[n.to_u64()].tag.is_empty() }
+
+pub fn is_control(tag: str) -> bool { tag == "input" || tag == "textarea" || tag == "select" }
+
+priv fn is_replaced(tag: str) -> bool {
+    match tag { "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "svg" | "input" | "textarea" | "select" => true, _ => false }
+}
+
+priv fn blockish(s: crimson.style.Style) -> bool {
+    match s.display { .Block | .Flex | .Grid | .Table | .ListItem | .Row | .RowGroup | .Cell => true, _ => false }
+}
+
+priv fn out_of_flow(s: crimson.style.Style) -> bool { s.pos == .Absolute || s.pos == .Fixed }
+
+/// A block that isn't a table has table rows directly in it.
+priv fn has_rows(c: Input, n: u32) -> bool {
+    let d = sty(c, n).display
+    if d != .Block && d != .InlineBlock && d != .ListItem { return false }
+    for k in c.doc.nodes[n.to_u64()].kids {
+        if is_text(c, k) { continue }
+        let q = sty(c, k).display
+        if q == .Row || q == .RowGroup { return true }
+        if q != .None { return false }
+    }
+    false
+}
+
+/// If an inline element has a block inside, it is laid out like a block.
+priv fn has_block(c: Input, n: u32, depth: u32) -> bool {
+    if depth > 40 { return false }
+    for k in c.doc.nodes[n.to_u64()].kids {
+        if is_text(c, k) { continue }
+        let s = sty(c, k)
+        if s.display == .None || out_of_flow(s) || s.float != .None { continue }
+        if blockish(s) { return true }
+        if (s.display == .Inline || s.display == .Contents) && has_block(c, k, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn is_blank(s: str) -> bool {
+    for i in 0..s.len() { if !crimson.text.is_space(s.byte(i)) { return false } }
+    true
+}
+
+priv fn line_height(f: crimson.font.Fonts, s: crimson.style.Style, asc: f32, desc: f32) -> f32 {
+    if s.lh > 0.0 { s.lh } else if s.lh < 0.0 { 0.0 - s.lh * s.size } else { asc + desc + (f.gap[crimson.font.face_of(s).to_u64()] * s.size).round() }
+}
+
+/// A text node after white space and case conversion.
+/// The part of a line box above the baseline. On a normal line the font's
+/// gap goes entirely on top; with a given height the gap is split in two (as in Chrome).
+priv fn rise_above(s: crimson.style.Style, lh: f32, asc: f32, desc: f32) -> f32 {
+    if s.lh == 0.0 { lh - desc } else { ((lh - asc - desc) / 2.0).floor() + asc }
+}
+
+priv fn transform(s: str, how: u8, tr: bool) -> str from {} {
+    if how == 0 { return "$s" }
+    let out = std.text.with_capacity(s.len())
+    let start = true
+    for ch in s.chars() {
+        let v = if how == 1 || (how == 3 && start) { crimson.text.upper_char(ch, tr) } else if how == 2 { crimson.text.lower_char(ch, tr) } else { let same: u32 = ch
+            same }
+        std.text.push_scalar(mut out, v)
+        start = ch == ' ' || ch == '\n' || ch == '\t' || ch == '-' || ch == '('
+    }
+    out
+}
+
+priv fn is_cjk(c: u32) -> bool { (c >= 0x2e80 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7af) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xff60) || (c >= 0x20000 && c <= 0x3ffff) }
+
+// ---------------------------------------------------------------- inline tokens
+
+@derive(Copy, Eq)
+priv enum Tk { Word, Break, Atom, Open, Close, Float, Abs }
+
+priv struct Tok {
+    kind: Tk
+    /// The node that owns the style
+    node: u32
+    text: str = ""
+    w: f32 = 0.0
+    /// Width of the space before it, if any
+    gap: f32 = 0.0
+    brk: bool = false
+    wrap: bool = true
+}
+
+priv struct Gather { toks: Vec<Tok> = [], space: bool = false, start: bool = true, gap: f32 = 0.0 }
+
+priv fn Gather.add(mut g: Gather, move t: Tok) {
+    t.gap = if g.space && !g.start { g.gap } else { 0.0 }
+    t.brk = t.brk || (g.space && !g.start)
+    g.space = false
+    g.start = false
+    g.toks.push(move t)
+}
+
+priv fn gather(c: Input, mut o: Out, mut f: crimson.font.Fonts, mut g: Gather, n: u32, cw: f32) needs { crimson.font.Native } {
+    let k = n.to_u64()
+    let s = sty(c, n)
+    if s.display == .None { return }
+    if c.doc.nodes[k].tag.is_empty() {
+        gather_text(c, mut f, mut g, n)
+        return
+    }
+    if out_of_flow(s) {
+        g.toks.push(Tok { kind: .Abs, node: n })
+        return
+    }
+    if s.float != .None {
+        g.toks.push(Tok { kind: .Float, node: n })
+        return
+    }
+    let tag = c.doc.nodes[k].tag
+    if tag == "br" {
+        g.toks.push(Tok { kind: .Break, node: n })
+        g.start = true
+        g.space = false
+        return
+    }
+    if tag == "wbr" {
+        g.toks.push(Tok { kind: .Open, node: n, brk: true })
+        return
+    }
+    if (s.display == .Inline || s.display == .Contents) && !is_replaced(tag) {
+        let left = s.margin[3].resolve(cw) + s.border(3) + s.padding[3].resolve(cw)
+        let right = s.margin[1].resolve(cw) + s.border(1) + s.padding[1].resolve(cw)
+        // The opening takes over the space before it so that the box sticks to the word
+        let opens = g.space && !g.start
+        g.toks.push(Tok { kind: .Open, node: n, w: left, gap: if opens { g.gap } else { 0.0 }, brk: opens, wrap: s.ws != .NoWrap })
+        if opens {
+            g.space = false
+            g.start = left == 0.0
+        }
+        for q in c.doc.nodes[k].kids { gather(c, mut o, mut f, mut g, q, cw) }
+        g.toks.push(Tok { kind: .Close, node: n, w: right })
+        return
+    }
+    g.add(Tok { kind: .Atom, node: n, brk: true })
+    g.space = false
+}
+
+priv fn gather_text(c: Input, mut f: crimson.font.Fonts, mut g: Gather, n: u32) needs { crimson.font.Native } {
+    let s = sty(c, n)
+    if s.size < 0.5 { return }
+    let t = transform(c.doc.nodes[n.to_u64()].text, s.upper, c.doc.turkish)
+    let face = crimson.font.face_of(s)
+    let sp = f.width(face, s.size, s.spacing, " ")
+    let keep = s.ws == .Pre || s.ws == .PreWrap
+    let wrap = s.ws != .NoWrap && s.ws != .Pre
+    let i: u64 = 0
+    let len = t.len()
+    let a: u64 = 0
+    while i <= len {
+        let end = i == len
+        let b: u8 = if end { ' ' } else { t.byte(i) }
+        if end || crimson.text.is_space(b) {
+            if i > a { word(mut f, mut g, n, t[a..i], face, s, wrap) }
+            if end { break }
+            if b == '\n' && s.ws != .Normal && s.ws != .NoWrap {
+                g.toks.push(Tok { kind: .Break, node: n })
+                g.start = true
+                g.space = false
+            } else if keep {
+                let w = if b == '\t' { sp * 8.0 } else { sp }
+                g.toks.push(Tok { kind: .Word, node: n, text: " ", w, brk: wrap, wrap })
+                g.start = false
+            } else {
+                g.space = true
+                g.gap = sp
+            }
+            i += 1
+            a = i
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn word(mut f: crimson.font.Fonts, mut g: Gather, n: u32, t: str, face: u32, s: crimson.style.Style, wrap: bool) needs { crimson.font.Native } {
+    // In CJK every character can break, in Latin text after a hyphen
+    let a: u64 = 0
+    let i: u64 = 0
+    let first = true
+    while i < t.len() {
+        let (ch, k) = crimson.font.scalar(t, i)
+        let cjk = is_cjk(ch)
+        let hyphen = ch == '-' && i > a && i + 1 < t.len() && crimson.text.is_alpha(t.byte(i + 1))
+        if (cjk || ch == 0x200b || ch == 0xad) && i > a && wrap {
+            let part = t[a..i]
+            g.add(Tok { kind: .Word, node: n, text: "$part", w: f.width(face, s.size, s.spacing, part), brk: !first, wrap })
+            first = false
+            a = i
+        }
+        i += k
+        if (cjk || hyphen) && wrap {
+            let part = t[a..i]
+            g.add(Tok { kind: .Word, node: n, text: "$part", w: f.width(face, s.size, s.spacing, part), brk: !first, wrap })
+            first = false
+            a = i
+        }
+    }
+    if i > a {
+        let part = t[a..i]
+        g.add(Tok { kind: .Word, node: n, text: "$part", w: f.width(face, s.size, s.spacing, part), brk: !first && wrap, wrap })
+    }
+}
+
+// ---------------------------------------------------------------- float
+
+priv fn Out.bounds(o: Out, y: f32, h: f32, x0: f32, x1: f32) -> (f32, f32) {
+    let l = x0
+    let r = x1
+    for q in o.floats {
+        if q.y < y + std.num.max(h, 1.0) && q.y + q.h > y {
+            if q.left { l = std.num.max(l, q.x + q.w) } else { r = std.num.min(r, q.x) }
+        }
+    }
+    (l, r)
+}
+
+/// The nearest end of a float below `y`.
+priv fn Out.next_float(o: Out, y: f32) -> f32 {
+    let best = HUGE
+    for q in o.floats { if q.y + q.h > y + 0.01 && q.y + q.h < best { best = q.y + q.h } }
+    best
+}
+
+priv fn Out.clear_y(o: Out, side: crimson.style.Side, y: f32) -> f32 {
+    let best = y
+    for q in o.floats {
+        if side == .Both || (side == .Left && q.left) || (side == .Right && !q.left) { best = std.num.max(best, q.y + q.h) }
+    }
+    best
+}
+
+priv fn place_float(c: Input, mut o: Out, mut f: crimson.font.Fonts, n: u32, x0: f32, x1: f32, y: f32, h: f32) needs { crimson.font.Native } {
+    let s = sty(c, n)
+    let cw = x1 - x0
+    let ml = s.margin[3].resolve(cw)
+    let mr = s.margin[1].resolve(cw)
+    let mt = s.margin[0].resolve(cw)
+    let mb = s.margin[2].resolve(cw)
+    let m = o.mark()
+    let w = fit_width(c, mut o, mut f, n, cw - ml - mr, cw)
+    let keep = std.mem.replace(mut o.floats, [])
+    let sz = layout_box(c, mut o, mut f, n, 0.0, 0.0, cw, h, w, -1.0)
+    o.floats = move keep
+    let tw = sz.w + ml + mr
+    let th = sz.h + mt + mb
+    let at = if s.clear != .None { o.clear_y(s.clear, y) } else { y }
+    for q in o.floats { at = std.num.max(at, q.y) }
+    let left = s.float == .Left
+    let l = x0
+    let r = x1
+    for _i in 0..200 {
+        let (a, b) = o.bounds(at, th, x0, x1)
+        l = a
+        r = b
+        if r - l >= tw - 0.01 || (l <= x0 && r >= x1) { break }
+        let nx = o.next_float(at)
+        if nx >= HUGE { break }
+        at = nx
+    }
+    let fx = if left { l } else { r - tw }
+    o.shift(m, fx + ml, at + mt)
+    if tw > 0.0 && th > 0.0 { o.floats.push(FloatBox { left, x: fx, y: at, w: tw, h: th }) }
+}
+
+// ---------------------------------------------------------------- line layout
+
+@derive(Copy)
+priv struct Placed { tok: u64, x: f32, asc: f32, desc: f32, m: Mark, size: Size, rise: f32 }
+
+/// Lays out inline content; returns its height. `owner` is the block element.
+priv fn inline_run(c: Input, mut o: Out, mut f: crimson.font.Fonts, owner: u32, move g: Gather, x0: f32, y0: f32, w: f32) -> f32 needs { crimson.font.Native } {
+    let room_h = o.room_h
+    o.room_h = -1.0
+    let os = sty(c, owner)
+    let toks = move g.toks
+    let n = toks.len()
+    let any = false
+    for i in 0..n { if toks[i].kind != .Open && toks[i].kind != .Close || toks[i].w > 0.0 { any = true } }
+    if !any { return 0.0 }
+    let pend0 = o.pend.len()
+    let frag0 = o.frags.len()
+    let y = y0
+    let i: u64 = 0
+    let first_line = true
+    let count: u32 = 0
+    // Open inline boxes: (node)
+    let open: Vec<u32> = []
+    let oface = crimson.font.face_of(os)
+    let oasc = f.up(oface, os.size)
+    let odesc = f.down(oface, os.size)
+    let olh = line_height(f, os, oasc, odesc)
+    let visible = false
+    while i < n {
+        let (l, r) = o.bounds(y, olh, x0, x0 + w)
+        let indent = if first_line { os.indent } else { 0.0 }
+        l += indent
+        let line_x = l
+        let cur = l
+        let start = i
+        let line: Vec<Placed> = []
+        let floats_after: Vec<u32> = []
+        let has = false
+        let hard = false
+        let moved = false
+        while i < n {
+            let t = toks[i].kind
+            if t == .Break {
+                i += 1
+                hard = true
+                break
+            }
+            if t == .Abs {
+                o.pend.push(Pend { node: toks[i].node, x: cur, y })
+                i += 1
+                continue
+            }
+            if t == .Float {
+                if !has {
+                    place_float(c, mut o, mut f, toks[i].node, x0, x0 + w, y, room_h)
+                    let (a, b) = o.bounds(y, olh, x0, x0 + w)
+                    // No word on the line yet: move the edges
+                    let d = a + indent - line_x
+                    if d > 0.0 {
+                        for q in 0..line.len() { line[q].x += d }
+                        cur += d
+                        line_x = a + indent
+                    }
+                    r = b
+                } else {
+                    floats_after.push(toks[i].node)
+                }
+                i += 1
+                continue
+            }
+            // Width of an unbreakable group
+            let gw: f32 = 0.0
+            let j = i
+            loop {
+                if toks[j].kind == .Atom {
+                    let as_ = sty(c, toks[j].node)
+                    if toks[j].w == 0.0 {
+                        let aw = fit_width(c, mut o, mut f, toks[j].node, w - as_.margin[1].resolve(w) - as_.margin[3].resolve(w), w)
+                        toks[j].w = aw + as_.margin[1].resolve(w) + as_.margin[3].resolve(w)
+                    }
+                }
+                gw += toks[j].w + (if j == i && !has { 0.0 } else { toks[j].gap })
+                j += 1
+                if j >= n || toks[j].brk || toks[j].kind == .Break || toks[j].kind == .Float || toks[j].kind == .Abs || toks[j].kind == .Atom || toks[j - 1].kind == .Atom { break }
+            }
+            let nowrap = !toks[i].wrap || os.ws == .NoWrap || os.ws == .Pre
+            if cur + gw > r + 0.05 && !(nowrap && toks[i].kind != .Atom) {
+                if has { break }
+                // If it doesn't fit beside the float, move down
+                let nx = o.next_float(y)
+                if (l - indent > x0 || r < x0 + w) && nx < HUGE && line.is_empty() {
+                    y = nx
+                    moved = true
+                    break
+                }
+                let ts = sty(c, toks[i].node)
+                if toks[i].kind == .Word && ts.break_word && toks[i].text.len() > 1 && r - cur > ts.size {
+                    split_word(mut f, mut toks, i, r - cur, ts)
+                    n = toks.len()
+                    j = i + 1
+                }
+            }
+            for q in i..j {
+                let gap = if !has && toks[q].kind != .Open { 0.0 } else if !has { 0.0 } else { toks[q].gap }
+                cur += gap
+                let p = Placed { tok: q, x: cur, asc: 0.0, desc: 0.0, m: o.mark(), size: Size {}, rise: 0.0 }
+                if toks[q].kind == .Word || toks[q].kind == .Atom || toks[q].w > 0.0 { has = true }
+                line.push(p)
+                cur += toks[q].w
+            }
+            i = j
+        }
+        if moved { continue }
+        first_line = false
+        count += 1
+        let more = false
+        if os.clamp > 0 && count >= os.clamp { for q in i..n { if toks[q].kind == .Word || toks[q].kind == .Atom { more = true } } }
+        if os.clip && (more || (os.dots && cur > r + 0.5)) { cur = ellipsis(c, mut f, mut toks, mut line, cur, r) }
+        if more { i = n }
+        // In quirks mode only a line holding nothing but inline elements of another size gets no base height
+        let strut = true
+        if c.quirks && has {
+            strut = false
+            for q in line {
+                let t = toks[q.tok]
+                if t.kind == .Word && c.doc.nodes[t.node.to_u64()].parent == owner { strut = true }
+            }
+        }
+        // Vertical measures
+        let above = if (has || hard) && strut { rise_above(os, olh, oasc, odesc) } else { 0.0 }
+        let below = if (has || hard) && strut { olh - above } else { 0.0 }
+        if has || hard { visible = true }
+        let tall: f32 = 0.0
+        for q in 0..line.len() {
+            let k = line[q].tok
+            let ts = sty(c, toks[k].node)
+            if toks[k].kind == .Word {
+                let face = crimson.font.face_of(ts)
+                let a = f.up(face, ts.size)
+                let d = f.down(face, ts.size)
+                let lh = line_height(f, ts, a, d)
+                let rise = raise_of(c, toks[k].node, owner)
+                let up = rise_above(ts, lh, a, d) + rise
+                line[q].rise = rise
+                line[q].asc = a
+                line[q].desc = d
+                above = std.num.max(above, up)
+                below = std.num.max(below, lh - up)
+            } else if toks[k].kind == .Atom {
+                let ml = ts.margin[3].resolve(w)
+                let mt = ts.margin[0].resolve(w)
+                let mb = ts.margin[2].resolve(w)
+                let bw = toks[k].w - ml - ts.margin[1].resolve(w)
+                let m = o.mark()
+                let keep = std.mem.replace(mut o.floats, [])
+                let sz = layout_box(c, mut o, mut f, toks[k].node, line[q].x + ml, 0.0, w, room_h, bw, -1.0)
+                o.floats = move keep
+                line[q].m = m
+                line[q].size = sz
+                let hh = sz.h + mt + mb
+                let up = match ts.valign {
+                    1 | 3 => {
+                        tall = std.num.max(tall, hh)
+                        0.0
+                    }
+                    2 => hh / 2.0 + os.size * 0.25,
+                    _ => (if is_line_control(c, toks[k].node) {
+                        let face = crimson.font.face_of(ts)
+                        let (a, d) = (f.up(face, ts.size), f.down(face, ts.size))
+                        (sz.h - a - d) / 2.0 + a
+                    } else { baseline_of(c, o, m, toks[k].node, sz.h) }) + mt + (if ts.valign == 5 { os.size * 0.35 } else if ts.valign == 4 { 0.0 - os.size * 0.2 } else { 0.0 }),
+                }
+                line[q].asc = up
+                if ts.valign != 1 && ts.valign != 3 {
+                    above = std.num.max(above, up)
+                    below = std.num.max(below, hh - up)
+                }
+            }
+        }
+        if tall > above + below { below = tall - above }
+        let lh = above + below
+        let base = y + above
+        // Horizontal alignment
+        let free = r - cur
+        let dx: f32 = 0.0
+        let extra: f32 = 0.0
+        if free > 0.0 {
+            match os.align {
+                .Center => { dx = free / 2.0 }
+                .End => { dx = free }
+                .Justify => if i < n && !hard {
+                    let gaps: f32 = 0.0
+                    for q in 0..line.len() { if line[q].x > line_x && toks[line[q].tok].gap > 0.0 { gaps += 1.0 } }
+                    if gaps > 0.0 { extra = free / gaps }
+                },
+                _ => {}
+            }
+        }
+        if extra > 0.0 {
+            let add: f32 = 0.0
+            for q in 0..line.len() {
+                if line[q].x > line_x && toks[line[q].tok].gap > 0.0 { add += extra }
+                if toks[line[q].tok].kind == .Atom {
+                    o.shift_atom(line, q, add)
+                }
+                line[q].x += add
+            }
+        } else if dx > 0.0 {
+            for q in 0..line.len() {
+                if toks[line[q].tok].kind == .Atom { o.shift_atom(line, q, dx) }
+                line[q].x += dx
+            }
+        }
+        emit_line(c, mut o, mut f, toks, line, mut open, w, y, lh, base, above, cur + dx)
+        for fl in floats_after { place_float(c, mut o, mut f, fl, x0, x0 + w, y + lh, room_h) }
+        y += lh
+        if i == start && !hard {
+            // Safety: there must be progress
+            i += 1
+        }
+    }
+    if o.frags.len() > frag0 {
+        if o.pend.len() > pend0 { place_inline(c, mut o, mut f, owner, pend0, frag0) }
+        o.frags.truncate(frag0)
+    }
+    if visible { y - y0 } else { std.num.max(y - y0, 0.0) }
+}
+
+/// Places the absolute boxes whose containing block is an inline element; leaves the rest.
+priv fn place_inline(c: Input, mut o: Out, mut f: crimson.font.Fonts, owner: u32, pend0: u64, frag0: u64) needs { crimson.font.Native } {
+    let mine: Vec<(Pend, Frag)> = []
+    let rest: Vec<Pend> = []
+    for i in pend0..o.pend.len() {
+        let p = o.pend[i]
+        let k = c.doc.nodes[p.node.to_u64()].parent
+        let hit = false
+        let box = Frag { node: 0, x0: HUGE, y0: HUGE, x1: -HUGE, y1: -HUGE }
+        while k != crimson.dom.NONE && k != owner && !hit && sty(c, p.node).pos == .Absolute {
+            for q in frag0..o.frags.len() {
+                let g = o.frags[q]
+                if g.node != k { continue }
+                hit = true
+                box.x0 = std.num.min(box.x0, g.x0)
+                box.y0 = std.num.min(box.y0, g.y0)
+                box.x1 = std.num.max(box.x1, g.x1)
+                box.y1 = std.num.max(box.y1, g.y1)
+            }
+            k = c.doc.nodes[k.to_u64()].parent
+        }
+        if hit { mine.push((p, box)) } else { rest.push(p) }
+    }
+    o.pend.truncate(pend0)
+    for p in rest { o.pend.push(p) }
+    for m in mine {
+        let from = o.pend.len()
+        o.pend.push(m.0)
+        place_pending(c, mut o, mut f, from, m.1.x0, m.1.y0, m.1.x1 - m.1.x0, m.1.y1 - m.1.y0, false, false)
+    }
+}
+
+/// Shifts the items of a single atom on the line (up to where the next one starts).
+priv fn Out.shift_atom(mut o: Out, line: Vec<Placed>, q: u64, dx: f32) {
+    let a = line[q].m
+    let e = o.atom_end(line, q)
+    o.shift_range(a, e, dx, 0.0)
+}
+
+priv fn Out.atom_end(o: Out, line: Vec<Placed>, q: u64) -> Mark {
+    for k in q + 1..line.len() { if line[k].size.w > 0.0 || line[k].size.h > 0.0 { return line[k].m } }
+    o.mark()
+}
+
+priv fn split_word(mut f: crimson.font.Fonts, mut toks: Vec<Tok>, i: u64, room: f32, s: crimson.style.Style) needs { crimson.font.Native } {
+    let face = crimson.font.face_of(s)
+    let t = toks[i].text.clone()
+    let at: u64 = 0
+    let w: f32 = 0.0
+    while at < t.len() {
+        let (_, k) = crimson.font.scalar(t, at)
+        let cw = f.width(face, s.size, s.spacing, t[at..at + k])
+        if w + cw > room && at > 0 { break }
+        w += cw
+        at += k
+    }
+    if at >= t.len() { return }
+    let node = toks[i].node
+    let rest = "${t[at..]}"
+    toks[i].text = "${t[..at]}"
+    let full = toks[i].w
+    toks[i].w = w
+    toks.insert(i + 1, Tok { kind: .Word, node, text: move rest, w: full - w, brk: true }) catch { _ => () }
+}
+
+/// Shortens the end of a line so that "…" fits; returns the new end.
+priv fn ellipsis(c: Input, mut f: crimson.font.Fonts, mut toks: Vec<Tok>, mut line: Vec<Placed>, end: f32, r: f32) -> f32 needs { crimson.font.Native } {
+    while line.len() > 0 {
+        let last = line[line.len() - 1]
+        let k = last.tok
+        if toks[k].kind != .Word {
+            // A box alone stays as it is
+            if toks[k].kind == .Atom && last.x + toks[k].w <= r { return end }
+            let _ = line.pop() catch { _ => return end }
+            continue
+        }
+        let s = sty(c, toks[k].node)
+        let face = crimson.font.face_of(s)
+        let dots = f.width(face, s.size, s.spacing, "…")
+        let room = r - last.x - dots
+        let t = toks[k].text.clone()
+        let at: u64 = 0
+        let w: f32 = 0.0
+        while at < t.len() {
+            let (_, step) = crimson.font.scalar(t, at)
+            let cw = f.width(face, s.size, s.spacing, t[at..at + step])
+            if w + cw > room { break }
+            w += cw
+            at += step
+        }
+        if at == 0 && line.len() > 1 {
+            let _ = line.pop() catch { _ => return end }
+            continue
+        }
+        toks[k].text = "${t[..at]}…"
+        toks[k].w = w + dots
+        return last.x + w + dots
+    }
+    end
+}
+
+/// Superscript/subscript shift, summed up to the block owner.
+priv fn raise_of(c: Input, n: u32, owner: u32) -> f32 {
+    let r: f32 = 0.0
+    let k = c.doc.nodes[n.to_u64()].parent
+    while k != crimson.dom.NONE && k != owner {
+        let s = sty(c, k)
+        if s.valign == 5 { r += s.size * 0.4 }
+        if s.valign == 4 { r -= s.size * 0.2 }
+        k = c.doc.nodes[k.to_u64()].parent
+    }
+    r
+}
+
+/// There is no out-of-flow element between `n` and `top`.
+priv fn in_flow(c: Input, n: u32, top: u32) -> bool {
+    let k = n
+    while k != crimson.dom.NONE && k != top {
+        if out_of_flow(sty(c, k)) { return false }
+        k = c.doc.nodes[k.to_u64()].parent
+    }
+    true
+}
+
+/// A one-line text control: its baseline is that of its text, even when empty.
+priv fn is_line_control(c: Input, n: u32) -> bool {
+    let tag = c.doc.nodes[n.to_u64()].tag
+    if tag == "select" { return true }
+    if tag != "input" { return false }
+    match crimson.text.lower(c.doc.attr_or(n, "type", "text")) { "checkbox" | "radio" | "range" | "color" | "image" | "hidden" => false, _ => true }
+}
+
+/// Baseline of an inline block: the last line of text, or the bottom edge.
+priv fn baseline_of(c: Input, o: Out, m: Mark, n: u32, h: f32) -> f32 {
+    let tag = c.doc.nodes[n.to_u64()].tag
+    let s = sty(c, n)
+    if s.clip && s.display != .InlineFlex && !is_control(tag) && tag != "button" { return h }
+    if tag == "img" || tag == "svg" || tag == "video" || tag == "iframe" || tag == "canvas" { return h }
+    let i = o.items.len()
+    while i > m.items {
+        i -= 1
+        if o.items[i].kind == .Text && o.items[i].base > 0.0 && o.items[i].base <= h && in_flow(c, o.items[i].node, n) { return o.items[i].base }
+    }
+    if s.display == .InlineFlex {
+        // A flex box without text: the bottom edge of its first item
+        for kid in c.doc.nodes[n.to_u64()].kids {
+            let q = sty(c, kid)
+            if is_text(c, kid) || q.display == .None || out_of_flow(q) { continue }
+            for z in m.items..o.items.len() { if o.items[z].node == kid && o.items[z].kind != .Text { return std.num.min(o.items[z].y + o.items[z].h, h) } }
+            break
+        }
+    }
+    h
+}
+
+priv fn emit_line(c: Input, mut o: Out, mut f: crimson.font.Fonts, toks: Vec<Tok>, line: Vec<Placed>, mut open: Vec<u32>, w: f32, y: f32, lh: f32, base: f32, above: f32, end_x: f32) needs { crimson.font.Native } {
+    // Atoms were made during horizontal layout; put them at their vertical places
+    for q in 0..line.len() {
+        let k = line[q].tok
+        if toks[k].kind != .Atom { continue }
+        let ts = sty(c, toks[k].node)
+        let mt = ts.margin[0].resolve(w)
+        let mb = ts.margin[2].resolve(w)
+        let top = match ts.valign {
+            1 => y + mt,
+            3 => y + lh - line[q].size.h - mb,
+            _ => base - line[q].asc + mt,
+        }
+        let a = line[q].m
+        let e = o.atom_end(line, q)
+        o.shift_range(a, e, 0.0, top)
+    }
+    let _ = above
+    // Box backgrounds must stay below the text: boxes first
+    let boxes: Vec<(u32, f32, bool)> = []
+    let x_start = if line.is_empty() { end_x } else { line[0].x }
+    for b in open { boxes.push((b, x_start, false)) }
+    for q in 0..line.len() {
+        let k = line[q].tok
+        let node = toks[k].node
+        if toks[k].kind == .Open {
+            let s = sty(c, node)
+            boxes.push((node, line[q].x + s.margin[3].resolve(w), true))
+            open.push(node)
+        } else if toks[k].kind == .Close {
+            let s = sty(c, node)
+            let _ = open.pop() catch { _ => 0 }
+            let got = boxes.pop() catch { _ => (node, line[q].x, true) }
+            inline_box(c, mut o, mut f, node, got.1, line[q].x + toks[k].w - s.margin[1].resolve(w), base, got.2, true, w)
+        }
+    }
+    while (try boxes.pop()).ok() is .Some(b) { inline_box(c, mut o, mut f, b.0, b.1, end_x, base, b.2, false, w) }
+    // Text: consecutive words of the same node are gathered in one item
+    let q: u64 = 0
+    while q < line.len() {
+        let k = line[q].tok
+        if toks[k].kind != .Word {
+            q += 1
+            continue
+        }
+        let node = toks[k].node
+        let s = sty(c, node)
+        let text = toks[k].text.clone()
+        let x = line[q].x
+        let e = x + toks[k].w
+        let r = q + 1
+        let face = crimson.font.face_of(s)
+        let sp = f.width(face, s.size, s.spacing, " ")
+        while r < line.len() && toks[line[r].tok].kind == .Word && toks[line[r].tok].node == node {
+            let d = line[r].x - e
+            if d > 0.01 {
+                if std.f32.abs(d - sp) > 0.05 { break }
+                text.push(" ")
+            }
+            text.push(toks[line[r].tok].text)
+            e = line[r].x + toks[line[r].tok].w
+            r += 1
+        }
+        let b = base - line[q].rise
+        if !s.hidden {
+            o.push(Item {
+                kind: .Text, x, y: b - line[q].asc, w: e - x, h: line[q].asc + line[q].desc, node, color: s.color, text: move text, face,
+                size: s.size, spacing: s.spacing, base: b, deco: (if s.underline { 1 } else { 0 }) + (if s.strike { 2 } else { 0 }),
+            })
+        }
+        q = r
+    }
+}
+
+priv fn inline_box(c: Input, mut o: Out, mut f: crimson.font.Fonts, n: u32, x0: f32, x1: f32, base: f32, first: bool, last: bool, w: f32) needs { crimson.font.Native } {
+    let s = sty(c, n)
+    if !c.doc.nodes[n.to_u64()].id.is_empty() && first { o.tops.insert(n, base - s.size) }
+    if s.pos != .Static && x1 >= x0 {
+        let k = crimson.font.face_of(s).to_u64()
+        o.frags.push(Frag { node: n, x0: x0 + (if first { s.border(3) } else { 0.0 }), y0: base - f.up(crimson.font.face_of(s), s.size) - s.padding[0].resolve(w), x1: x1 - (if last { s.border(1) } else { 0.0 }), y1: base + f.down(crimson.font.face_of(s), s.size) + s.padding[2].resolve(w) })
+    }
+    if s.hidden || x1 <= x0 { return }
+    let any = s.bg != 0 || s.grad != 0 || s.bon[0] || s.bon[1] || s.bon[2] || s.bon[3] || !s.bg_image.is_empty()
+    let tag = c.doc.nodes[n.to_u64()].tag
+    if !any && tag != "a" { return }
+    let face = crimson.font.face_of(s).to_u64()
+    let top = base - f.up(crimson.font.face_of(s), s.size) - s.padding[0].resolve(w) - s.border(0)
+    let bot = base + f.down(crimson.font.face_of(s), s.size) + s.padding[2].resolve(w) + s.border(2)
+    if !any {
+        o.push(Item { kind: .Hit, x: x0, y: top, w: x1 - x0, h: bot - top, node: n })
+        return
+    }
+    paint_box(c, mut o, n, x0, top, x1 - x0, bot - top, first, last)
+}
+
+/// Adds the background and border items.
+priv fn paint_box(c: Input, mut o: Out, n: u32, x: f32, y: f32, w: f32, h: f32, first: bool, last: bool) {
+    let s = sty(c, n)
+    if s.hidden { return }
+    let rad = s.radius.px + s.radius.pct * std.num.min(w, h)
+    if s.shadow {
+        // The shadow written first is on top
+        for i in 0..2 {
+            let g = s.shades[1 - i]
+            if g.color != 0 { o.push(Item { kind: .Shadow, x, y, w, h, node: n, radius: rad, square: s.square, color: g.color, px: g.x, py: g.y, size: g.blur, spacing: g.spread }) }
+        }
+    }
+    if s.bg != 0 || s.grad != 0 { o.push(Item { kind: .Rect, x, y, w, h, node: n, color: s.bg, color2: s.grad, horizontal: s.grad_row, radius: rad, square: s.square }) }
+    if c.pic_of.get_cloned(n.to_u64() * 2 + 1) is .Some(p) {
+        o.push(Item { kind: .Image, x, y, w, h, node: n, radius: rad, square: s.square, pic: p, fit: if s.bg_cover == 1 { 2 } else if s.bg_cover == 2 { 1 } else { 3 }, tile: s.bg_repeat, px: s.bg_x.px + 10000.0 * s.bg_x.pct, py: s.bg_y.px + 10000.0 * s.bg_y.pct, color: s.ink, bw: [s.bg_w.resolve(w), s.bg_h.resolve(h), 0.0, 0.0] })
+    }
+    if s.bon[0] || s.bon[1] || s.bon[2] || s.bon[3] {
+        if s.native {
+            let one: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+            o.push(Item { kind: .Border, x, y, w, h, node: n, radius: rad, square: s.square, bw: one, bc: [s.border_color(0), s.border_color(1), s.border_color(2), s.border_color(3)] })
+            return
+        }
+        let bw: [f32; 4] = [s.border(0), if last { s.border(1) } else { 0.0 }, s.border(2), if first { s.border(3) } else { 0.0 }]
+        o.push(Item { kind: .Border, x, y, w, h, node: n, radius: rad, square: s.square, bw, bc: [s.border_color(0), s.border_color(1), s.border_color(2), s.border_color(3)] })
+    }
+}
+
+// ---------------------------------------------------------------- intrinsic widths
+
+/// Width without margins, with borders (minimum, preferred). The h field carries the preferred one.
+priv fn pref(c: Input, mut o: Out, mut f: crimson.font.Fonts, n: u32) -> Size needs { crimson.font.Native } {
+    let k = n.to_u64()
+    if o.pref[k].w >= 0.0 { return o.pref[k] }
+    let r = pref_raw(c, mut o, mut f, n)
+    o.pref[k] = r
+    r
+}
+
+/// Minimum/maximum width limits in pixels.
+priv fn lim(s: crimson.style.Style, pb: f32, v: f32) -> f32 {
+    let q = v
+    let ex = if s.border_box { 0.0 } else { pb }
+    if !s.max_w.auto && s.max_w.pct == 0.0 { q = std.num.min(q, s.max_w.px + ex) }
+    if !s.min_w.auto && s.min_w.pct == 0.0 { q = std.num.max(q, s.min_w.px + ex) }
+    q
+}
+
+priv fn pref_raw(c: Input, mut o: Out, mut f: crimson.font.Fonts, n: u32) -> Size needs { crimson.font.Native } {
+    let k = n.to_u64()
+    let s = sty(c, n)
+    if s.display == .None { return Size {} }
+    if is_text(c, n) { return inline_pref(c, mut o, mut f, [n]) }
+    let pb = s.padding[1].px + s.padding[3].px + s.border(1) + s.border(3)
+    if is_replaced(c.doc.nodes[k].tag) {
+        let z = replaced_size(c, mut f, n, HUGE, -1.0)
+        let v = lim(s, pb, z.w + pb)
+        return Size { w: if s.w.pct != 0.0 || s.max_w.pct != 0.0 { 0.0 } else { v }, h: v }
+    }
+    if !s.w.auto && s.w.pct == 0.0 && s.display != .Cell {
+        let v = lim(s, pb, if s.border_box { std.num.max(s.w.px, pb) } else { s.w.px + pb })
+        return Size { w: v, h: v }
+    }
+    let r = Size {}
+    let kids = c.doc.nodes[k].kids.view_of()
+    match s.display {
+        .Flex | .InlineFlex => {
+            let count: f32 = 0.0
+            let gap = s.col_gap.px
+            for q in kids {
+                let qs = sty(c, q)
+                if qs.display == .None || out_of_flow(qs) || (is_text(c, q) && is_blank(c.doc.nodes[q.to_u64()].text)) { continue }
+                let z = pref(c, mut o, mut f, q)
+                let m = qs.margin[1].px + qs.margin[3].px
+                if s.row {
+                    let basis = if !qs.basis.auto && qs.basis.pct == 0.0 && qs.basis.px > 0.0 { std.num.max(qs.basis.px, z.w) } else { z.h }
+                    let low = if qs.clip { 0.0 } else { z.w }
+                    r.h += basis + m
+                    r.w = if s.wrap { std.num.max(r.w, low + m) } else { r.w + low + m }
+                    count += 1.0
+                } else {
+                    r.h = std.num.max(r.h, z.h + m)
+                    r.w = std.num.max(r.w, z.w + m)
+                }
+            }
+            if count > 1.0 {
+                r.h += (count - 1.0) * gap
+                if !s.wrap { r.w += (count - 1.0) * gap }
+            }
+        }
+        .Grid => {
+            let ctx = crimson.style.Ctx { em: s.size, rem: 16.0, vw: c.vw, vh: c.vh }
+            let tr = tracks(s.cols, 0.0, 0.0, ctx)
+            let names = area_names(s.areas)
+            for q in names { while tr.len() < q.len() { tr.push(Track { auto: true }) } }
+            if tr.is_empty() { tr.push(Track { fr: 1.0 }) }
+            let items: Vec<u32> = []
+            for q in kids {
+                let qs = sty(c, q)
+                if qs.display == .None || out_of_flow(qs) || (is_text(c, q) && is_blank(c.doc.nodes[q.to_u64()].text)) { continue }
+                items.push(q)
+            }
+            let v: Vec<Size> = Vec.filled(tr.len(), Size {})
+            let wide = Size {}
+            for p in grid_place(c, items, tr.len(), tracks(s.rows, 0.0, 0.0, ctx).len(), names) {
+                let qs = sty(c, p.n)
+                let z = pref(c, mut o, mut f, p.n)
+                let m = if is_text(c, p.n) { 0.0 } else { qs.margin[1].px + qs.margin[3].px }
+                if p.cs == 1 { v[p.col] = Size { w: std.num.max(v[p.col].w, z.w + m), h: std.num.max(v[p.col].h, z.h + m) } } else { wide = Size { w: std.num.max(wide.w, z.w + m), h: std.num.max(wide.h, z.h + m) } }
+            }
+            // fr columns by their shares: the unit that satisfies the widest request
+            let unit: f32 = 0.0
+            for q in 0..tr.len() { if tr[q].fr > 0.0 { unit = std.num.max(unit, v[q].h / std.num.max(tr[q].fr, 1.0)) } }
+            for q in 0..tr.len() {
+                let t = tr[q]
+                if t.fr > 0.0 { r = Size { w: r.w + (if t.set_min { t.px } else { v[q].w }), h: r.h + unit * t.fr } }
+                else if t.auto { r = Size { w: r.w + (if t.set_min { t.px } else { v[q].w }), h: r.h + std.num.max(v[q].h, t.px) } }
+                else { r = Size { w: r.w + t.px, h: r.h + t.px } }
+            }
+            let gaps = (tr.len() - 1).to_f32() * s.col_gap.px
+            r = Size { w: std.num.max(r.w + gaps, wide.w), h: std.num.max(r.h + gaps, wide.h) }
+        }
+        _ if s.display == .Table || has_rows(c, n) => {
+            let t = table_shape(c, n)
+            let cols = table_cols(c, mut o, mut f, t, 0.0)
+            for q in cols { r = Size { w: r.w + q.w, h: r.h + q.h } }
+            let sp = if s.collapse { 0.0 } else { s.spacing_t }
+            let gaps = sp * (cols.len().to_f32() + 1.0)
+            r = if cols.is_empty() { Size {} } else { Size { w: r.w + gaps, h: r.h + gaps } }
+            for q in t.extra {
+                let qs = sty(c, q)
+                let z = pref(c, mut o, mut f, q)
+                let m = qs.margin[1].px + qs.margin[3].px
+                // A caption widens the table only as far as its narrowest form
+                r = Size { w: std.num.max(r.w, z.w + m), h: std.num.max(r.h, (if qs.caption { z.w } else { z.h }) + m) }
+            }
+        }
+        _ => {
+            let run: Vec<u32> = []
+            let fl: f32 = 0.0
+            // text-indent widens only the first line
+            let ind = s.indent
+            for q in kids {
+                let qs = sty(c, q)
+                if qs.display == .None || out_of_flow(qs) { continue }
+                let m = qs.margin[1].px + qs.margin[3].px
+                if qs.float != .None {
+                    let z = pref(c, mut o, mut f, q)
+                    fl += z.h + m
+                    r.w = std.num.max(r.w, z.w + m)
+                    continue
+                }
+                if !is_text(c, q) && (blockish(qs) || ((qs.display == .Inline || qs.display == .Contents) && has_block(c, q, 0))) {
+                    let z0 = inline_pref(c, mut o, mut f, run)
+                    if z0.h > 0.2 {
+                        z0 = Size { w: std.num.max(z0.w + ind, 0.0), h: std.num.max(z0.h + ind, 0.0) }
+                        ind = 0.0
+                    }
+                    run.clear()
+                    let z = pref(c, mut o, mut f, q)
+                    r = Size { w: std.num.max(r.w, std.num.max(z0.w, z.w + m)), h: std.num.max(r.h, std.num.max(z0.h + fl, z.h + m)) }
+                    continue
+                }
+                run.push(q)
+            }
+            let z = inline_pref(c, mut o, mut f, run)
+            if z.h > 0.2 { z = Size { w: std.num.max(z.w + ind, 0.0), h: std.num.max(z.h + ind, 0.0) } }
+            r = Size { w: std.num.max(r.w, z.w), h: std.num.max(r.h, z.h + fl) }
+        }
+    }
+    if s.display == .Cell && !s.w.auto && s.w.pct == 0.0 {
+        // A width given on a cell can't be smaller than the content's minimum
+        let v = std.num.max(lim(s, pb, if s.border_box { s.w.px } else { s.w.px + pb }), r.w + pb)
+        return Size { w: v, h: v }
+    }
+    let lo = lim(s, pb, r.w + pb)
+    let hi = lim(s, pb, std.num.max(r.h, r.w) + pb)
+    match s.fit { 1 => Size { w: hi, h: hi }, 2 => Size { w: lo, h: lo }, _ => Size { w: lo, h: hi } }
+}
+
+priv fn inline_pref(c: Input, mut o: Out, mut f: crimson.font.Fonts, run: Vec<u32>) -> Size needs { crimson.font.Native } {
+    if run.is_empty() { return Size {} }
+    let g = Gather {}
+    for q in run { gather(c, mut o, mut f, mut g, q, 0.0) }
+    let r = Size {}
+    let line: f32 = 0.0
+    let part: f32 = 0.0
+    for t in g.toks {
+        if t.kind == .Break {
+            r.h = std.num.max(r.h, line)
+            r.w = std.num.max(r.w, part)
+            line = 0.0
+            part = 0.0
+            continue
+        }
+        if t.kind == .Float || t.kind == .Abs { continue }
+        let w = t.w
+        let mn = t.w
+        if t.kind == .Atom {
+            let s = sty(c, t.node)
+            let z = pref(c, mut o, mut f, t.node)
+            let m = s.margin[1].px + s.margin[3].px
+            w = z.h + m
+            mn = z.w + m
+        }
+        line += w + (if line > 0.0 { t.gap } else { 0.0 })
+        if (t.brk && t.wrap) || t.kind == .Atom {
+            r.w = std.num.max(r.w, part)
+            part = mn
+        } else {
+            part += mn + t.gap
+        }
+    }
+    // Don't let rounding push the last word down
+    Size { w: std.num.max(r.w, part), h: std.num.max(r.h, line) + 0.1 }
+}
+
+/// Width of a box that shrinks to its content (with borders).
+priv fn fit_width(c: Input, mut o: Out, mut f: crimson.font.Fonts, n: u32, avail: f32, cw: f32) -> f32 needs { crimson.font.Native } {
+    let s = sty(c, n)
+    let pb = s.padding[1].resolve(cw) + s.padding[3].resolve(cw) + s.border(1) + s.border(3)
+    if !is_text(c, n) && is_replaced(c.doc.nodes[n.to_u64()].tag) {
+        let z = replaced_size(c, mut f, n, cw, -1.0)
+        return clamp_w(s, z.w + pb, cw, pb)
+    }
+    if !s.w.auto { return clamp_w(s, if s.border_box { std.num.max(s.w.resolve(cw), pb) } else { s.w.resolve(cw) + pb }, cw, pb) }
+    let z = pref(c, mut o, mut f, n)
+    if s.fit == 1 || s.fit == 2 { return clamp_w(s, z.h, cw, pb) }
+    // Percentage padding isn't counted in pref
+    let more = (s.padding[1].pct + s.padding[3].pct) * cw
+    clamp_w(s, std.num.min(z.h + more, std.num.max(avail, z.w + more)), cw, pb)
+}
+
+priv fn clamp_w(s: crimson.style.Style, v: f32, cw: f32, pb: f32) -> f32 {
+    let q = v
+    let ex = if s.border_box { 0.0 } else { pb }
+    if !s.max_w.auto && cw < HUGE { q = std.num.min(q, s.max_w.resolve(cw) + ex) }
+    if !s.min_w.auto && cw < HUGE { q = std.num.max(q, s.min_w.resolve(cw) + ex) }
+    std.num.max(q, 0.0)
+}
+
+priv fn clamp_h(s: crimson.style.Style, v: f32, ch: f32, pb: f32) -> f32 {
+    let q = v
+    let ex = if s.border_box { 0.0 } else { pb }
+    if !s.max_h.auto && (s.max_h.pct == 0.0 || ch >= 0.0) { q = std.num.min(q, s.max_h.resolve(ch) + ex) }
+    if !s.min_h.auto && (s.min_h.pct == 0.0 || ch >= 0.0) { q = std.num.max(q, s.min_h.resolve(ch) + ex) }
+    std.num.max(q, 0.0)
+}
+
+/// Size of the content box of an image or control.
+priv fn replaced_size(c: Input, mut f: crimson.font.Fonts, n: u32, cw: f32, ch: f32) -> Size needs { crimson.font.Native } {
+    let k = n.to_u64()
+    let s = sty(c, n)
+    let tag = c.doc.nodes[k].tag
+    let pbw = if s.border_box { s.padding[1].px + s.padding[3].px + s.border(1) + s.border(3) } else { 0.0 }
+    let pbh = if s.border_box { s.padding[0].px + s.padding[2].px + s.border(0) + s.border(2) } else { 0.0 }
+    let iw: f32 = 300.0
+    let ih: f32 = 150.0
+    let ratio: f32 = 0.0
+    if is_control(tag) {
+        let face = crimson.font.face_of(s)
+        let lh = line_height(f, s, f.up(face, s.size), f.down(face, s.size))
+        let label = control_text(c, n)
+        // Chrome: the average letter is as wide as 'x'; in Arial it is rounded to a whole pixel
+        let one = f.width(face, s.size, 0.0, "x")
+        if face == 0 { one = one.round() }
+        let kind = crimson.text.lower(c.doc.attr_or(n, "type", "text"))
+        if tag == "textarea" {
+            iw = crimson.text.parse_u32(c.doc.attr_or(n, "cols", "20"), 20).to_f32() * one + 15.0
+            iw = iw.ceil()
+            ih = crimson.text.parse_u32(c.doc.attr_or(n, "rows", "2"), 2).to_f32() * lh
+        } else if tag == "select" {
+            // The widest option decides
+            iw = 0.0
+            let opts: Vec<u32> = []
+            options(c.doc, n, mut opts)
+            for x in opts { iw = std.num.max(iw, f.width(face, s.size, 0.0, std.text.join(crimson.text.words(c.doc.text_of(x)), " "))) }
+            iw = (iw + 22.0).ceil() - 6.0
+            ih = lh
+        } else if kind == "range" {
+            iw = 129.0
+            ih = 16.0
+        } else if kind == "color" {
+            iw = 42.0
+            ih = 21.0
+        } else if kind == "file" {
+            iw = 245.0
+            ih = lh
+        } else if kind == "date" || kind == "month" || kind == "week" || kind == "time" || kind == "datetime-local" {
+            iw = (s.size * 8.12).round()
+            ih = lh
+        } else if kind == "submit" || kind == "button" || kind == "reset" {
+            iw = f.width(face, s.size, 0.0, label.0)
+            ih = lh
+        } else if kind == "checkbox" || kind == "radio" {
+            iw = 13.0
+            ih = 13.0
+        } else {
+            iw = crimson.text.parse_u32(c.doc.attr_or(n, "size", "20"), 20).to_f32() * one + std.num.max(f.most[face.to_u64()] * s.size - one, 0.0)
+            iw = iw.ceil()
+            ih = lh
+        }
+    } else if tag != "svg" && c.pic_of.get_cloned(n.to_u64() * 2) is .Some(p) {
+        iw = c.pics[p.to_u64()].w.to_f32()
+        ih = c.pics[p.to_u64()].h.to_f32()
+        if ih > 0.0 { ratio = iw / ih }
+        // An SVG without a natural size takes the remaining width like a block
+        if c.pics[p.to_u64()].loose && ratio > 0.0 {
+            iw = if cw < HUGE { std.num.max(cw - s.margin[1].resolve(cw) - s.margin[3].resolve(cw) - s.padding[1].resolve(cw) - s.padding[3].resolve(cw) - s.border(1) - s.border(3), 0.0) } else { 300.0 }
+            ih = iw / ratio
+        }
+    } else if tag == "img" {
+        // An image not loaded yet: as much room as its alt text
+        let alt = c.doc.attr_or(n, "alt", "")
+        iw = if alt.is_empty() { 0.0 } else { std.num.min(f.width(crimson.font.face_of(s), s.size, 0.0, alt) + 4.0, 300.0) }
+        ih = if alt.is_empty() { 0.0 } else { s.size * 1.3 }
+        let aw = crimson.text.parse_u32(c.doc.attr_or(n, "width", ""), 0).to_f32()
+        let ah = crimson.text.parse_u32(c.doc.attr_or(n, "height", ""), 0).to_f32()
+        if aw > 0.0 && ah > 0.0 { ratio = aw / ah }
+    } else if tag == "svg" {
+        iw = s.size
+        ih = s.size
+        let vb = crimson.css.split_ws(c.doc.attr_or(n, "viewbox", "").replace(",", " "))
+        if vb.len() == 4 {
+            let (a, _) = crimson.text.number(vb[2], 0)
+            let (b, _) = crimson.text.number(vb[3], 0)
+            if a > 0.0 && b > 0.0 {
+                ratio = (a / b).to_f32()
+                // An SVG without a size: the remaining width, or 300 if unknown
+                iw = if cw < HUGE { std.num.max(cw - s.margin[1].resolve(cw) - s.margin[3].resolve(cw) - s.padding[1].resolve(cw) - s.padding[3].resolve(cw) - s.border(1) - s.border(3), 0.0) } else { 300.0 }
+                ih = iw / ratio
+            }
+        }
+    }
+    if s.ratio > 0.0 { ratio = s.ratio }
+    let w_set = !s.w.auto && (s.w.pct == 0.0 || cw < HUGE)
+    let h_set = !s.h.auto && (s.h.pct == 0.0 || ch >= 0.0)
+    let w = if w_set { std.num.max(s.w.resolve(cw) - pbw, 0.0) } else { iw }
+    let h = if h_set { std.num.max(s.h.resolve(ch) - pbh, 0.0) } else { ih }
+    if ratio > 0.0 {
+        if w_set && !h_set { h = w / ratio }
+        if h_set && !w_set { w = h * ratio }
+    }
+    // Apply the max/min limits while keeping the ratio
+    if !s.max_w.auto && (s.max_w.pct == 0.0 || cw < HUGE) {
+        let m = std.num.max(s.max_w.resolve(cw) - pbw, 0.0)
+        if w > m {
+            w = m
+            if ratio > 0.0 && !h_set { h = w / ratio }
+        }
+    }
+    if !s.max_h.auto && (s.max_h.pct == 0.0 || ch >= 0.0) {
+        let m = std.num.max(s.max_h.resolve(ch) - pbh, 0.0)
+        if h > m {
+            h = m
+            if ratio > 0.0 && !w_set { w = h * ratio }
+        }
+    }
+    Size { w, h }
+}
+
+/// The control's visible text and whether it is dimmed (placeholder).
+pub fn control_text(c: Input, n: u32) -> (str, bool) {
+    let d = c.doc
+    let tag = d.nodes[n.to_u64()].tag
+    if tag == "select" {
+        let opts: Vec<u32> = []
+        options(d, n, mut opts)
+        let pick = crimson.dom.NONE
+        for x in opts { if d.has(x, "selected") { pick = x } }
+        if pick == crimson.dom.NONE && opts.len() > 0 { pick = opts[0] }
+        if pick == crimson.dom.NONE { return ("", false) }
+        return (std.text.join(crimson.text.words(d.text_of(pick)), " "), false)
+    }
+    if tag == "textarea" {
+        let v = d.attr(n, "value") ?? d.text_of(n)
+        return if v.is_empty() { (d.attr_or(n, "placeholder", ""), true) } else { (v, false) }
+    }
+    let kind = crimson.text.lower(d.attr_or(n, "type", "text"))
+    let v = d.attr_or(n, "value", "")
+    match kind {
+        "submit" => (if d.has(n, "value") { v } else { "Submit" }, false),
+        "reset" => (if v.is_empty() { "Reset" } else { v }, false),
+        "button" => (v, false),
+        "password" => (std.text.repeat("•", v.len()), false),
+        "checkbox" | "radio" | "hidden" | "image" | "range" | "color" => ("", false),
+        "file" => ("No file chosen", true),
+        _ => if v.is_empty() { (d.attr_or(n, "placeholder", ""), true) } else { (v, false) },
+    }
+}
+
+pub fn options(d: crimson.dom.Doc, n: u32, mut out: Vec<u32>) {
+    for k in d.nodes[n.to_u64()].kids {
+        if d.nodes[k.to_u64()].tag == "option" { out.push(k) } else { options(d, k, mut out) }
+    }
+}
+
+// ---------------------------------------------------------------- box
+
+/// Lays out a box so that its border's top left is at (x, y); returns the size of the border box.
+/// cw/ch: width and (if known) height of the container; fw/fh >= 0 is an imposed border box size.
+pub fn layout_box(c: Input, mut o: Out, mut f: crimson.font.Fonts, n: u32, x: f32, y: f32, cw: f32, ch: f32, fw: f32, fh: f32) -> Size needs { crimson.font.Native } {
+    let k = n.to_u64()
+    if is_text(c, n) {
+        let g = Gather {}
+        gather(c, mut o, mut f, mut g, n, cw)
+        let w = if fw >= 0.0 { fw } else { cw }
+        return Size { w, h: inline_run(c, mut o, mut f, c.doc.nodes[k].parent, move g, x, y, w) }
+    }
+    if o.depth > 300 { return Size {} }
+    o.depth += 1
+    let r = box_inner(c, mut o, mut f, n, x, y, cw, ch, fw, fh)
+    o.depth -= 1
+    r
+}
+
+priv fn box_inner(c: Input, mut o: Out, mut f: crimson.font.Fonts, n: u32, x: f32, y: f32, cw: f32, ch: f32, fw: f32, fh: f32) -> Size needs { crimson.font.Native } {
+    let k = n.to_u64()
+    let s = sty(c, n)
+    let tag = c.doc.nodes[k].tag
+    let pt = s.padding[0].resolve(cw) + s.border(0)
+    let pr = s.padding[1].resolve(cw) + s.border(1)
+    let pb = s.padding[2].resolve(cw) + s.border(2)
+    let pl = s.padding[3].resolve(cw) + s.border(3)
+    if !c.doc.nodes[k].id.is_empty() { o.tops.insert(n, y) }
+    let m = o.mark()
+    if is_replaced(tag) {
+        let z = replaced_size(c, mut f, n, cw, ch)
+        let w = if fw >= 0.0 { fw } else { z.w + pl + pr }
+        let auto_h = z.h + pt + pb
+        // Keep the ratio at the imposed width
+        if fw >= 0.0 && s.h.auto && z.w > 0.0 && tag != "input" && tag != "select" && tag != "textarea" && std.f32.abs(fw - pl - pr - z.w) > 0.5 && c.pic_of.contains(n.to_u64() * 2) {
+            auto_h = (fw - pl - pr) * z.h / z.w + pt + pb
+        }
+        let h = clamp_h(s, if fh >= 0.0 { fh } else { auto_h }, ch, pt + pb)
+        paint_box(c, mut o, n, x, y, w, h, true, true)
+        replaced_paint(c, mut o, mut f, n, x + pl, y + pt, w - pl - pr, h - pt - pb)
+        if c.trace { o.push(Item { kind: .Hit, x, y, w, h, node: n, probe: true }) }
+        finish(c, mut o, n, m, x, y, w, h)
+        if s.scale != 1.0 { o.scale(m, x + w / 2.0, y + h / 2.0, s.scale) }
+        if s.turn != 0.0 { o.turn(m, x + w / 2.0, y + h / 2.0, s.turn) }
+        if s.moved { o.shift(m, s.move_x.px + s.move_x.pct * w, s.move_y.px + s.move_y.pct * h) }
+        return Size { w, h }
+    }
+    let w = if fw >= 0.0 { fw } else {
+        let auto_w = cw - s.margin[1].resolve(cw) - s.margin[3].resolve(cw)
+        clamp_w(s, if s.w.auto { std.num.max(auto_w, 0.0) } else if s.border_box { std.num.max(s.w.resolve(cw), pl + pr) } else { s.w.resolve(cw) + pl + pr }, cw, pl + pr)
+    }
+    let iw = std.num.max(w - pl - pr, 0.0)
+    // Definite height
+    let dh: f32 = -1.0
+    if fh >= 0.0 { dh = fh } else if !s.h.auto && (s.h.pct == 0.0 || ch >= 0.0) {
+        dh = if s.border_box { std.num.max(s.h.resolve(ch), pt + pb) } else { s.h.resolve(ch) + pt + pb }
+        dh = clamp_h(s, dh, ch, pt + pb)
+    } else if s.ratio > 0.0 && s.h.auto { dh = w / s.ratio }
+    let ih = if dh >= 0.0 { std.num.max(dh - pt - pb, 0.0) } else { -1.0 }
+    paint_box(c, mut o, n, x, y, w, std.num.max(dh, 0.0), true, true)
+    let painted = o.mark()
+    let keep_clip = o.clip
+    if s.clip && tag != "body" && tag != "html" {
+        o.clips.push(ClipBox { x: x + s.border(3), y: y + s.border(0), w: w - s.border(1) - s.border(3), h: HUGE, parent: o.clip, square: s.square, node: n })
+        o.clip = o.clips.len().to_u32()
+    }
+    let my_clip = o.clip
+    let within = o.mark()
+    let bfc = s.clip || s.root || s.col_w > 0.0 || s.col_n > 1 || s.float != .None || s.display == .InlineBlock || s.display == .Cell || out_of_flow(s) || fw >= 0.0
+    let keep: Vec<FloatBox> = []
+    if bfc { keep = std.mem.replace(mut o.floats, []) }
+    let inner = match s.display {
+        .Flex | .InlineFlex => flex(c, mut o, mut f, n, x + pl, y + pt, iw, ih, std.num.max(s.min_h.or(std.num.max(ch, 0.0), 0.0) - (if s.border_box { pt + pb } else { 0.0 }), 0.0)),
+        .Grid => grid(c, mut o, mut f, n, x + pl, y + pt, iw, ih, std.num.max(s.min_h.or(std.num.max(ch, 0.0), 0.0) - (if s.border_box { pt + pb } else { 0.0 }), 0.0)),
+        .Table => table(c, mut o, mut f, n, x + pl, y + pt, iw),
+        _ if (s.col_w > 0.0 || s.col_n > 1) && iw < HUGE => columns(c, mut o, mut f, n, x + pl, y + pt, iw),
+        _ if has_rows(c, n) => {
+            // The anonymous table around rows shrinks to its content
+            let z = Size {}
+            for q in table_cols(c, mut o, mut f, table_shape(c, n), 0.0) { z.h += q.h + (if s.collapse { 0.0 } else { s.spacing_t }) }
+            table(c, mut o, mut f, n, x + pl, y + pt, std.num.min(iw, z.h + (if s.collapse { 0.0 } else { s.spacing_t })))
+        }
+        _ => flow(c, mut o, mut f, n, x + pl, y + pt, iw, ih, bfc || pt > 0.0, bfc || pb > 0.0 || dh >= 0.0),
+    }
+    if bfc {
+        // A new formatting context contains its floats
+        inner = std.num.max(inner, o.clear_y(.Both, y + pt) - y - pt)
+        o.floats = move keep
+    }
+    if s.trim != 0 && inner > 0.0 && (s.display == .Block || s.display == .Inline || s.display == .InlineBlock || s.display == .ListItem) {
+        let face = crimson.font.face_of(s)
+        let asc = f.up(face, s.size)
+        let desc = f.down(face, s.size)
+        let lh = line_height(f, s, asc, desc)
+        let head = rise_above(s, lh, asc, desc)
+        let up = if s.trim & 1 != 0 { head - f.cap[face.to_u64()] * s.size } else { 0.0 }
+        o.shift(painted, 0.0, 0.0 - up)
+        inner = std.num.max(inner - up - (if s.trim & 2 != 0 { lh - head } else { 0.0 }), 0.0)
+    }
+    let h = if dh >= 0.0 { dh } else { clamp_h(s, inner + pt + pb, ch, pt + pb) }
+    if s.display == .Cell && fh >= 0.0 && s.valign != 1 && h - pt - pb > inner {
+        o.shift(painted, 0.0, (h - pt - pb - inner) * (if s.valign == 2 { 0.5 } else if s.valign == 3 { 1.0 } else { 0.0 }))
+    }
+    // A button's content is centered vertically
+    if tag == "button" && s.display != .Flex && s.display != .InlineFlex && s.display != .Grid && h - pt - pb > inner + 0.5 { o.shift(painted, 0.0, (h - pt - pb - inner) / 2.0) }
+    if s.display == .ListItem && s.list > 0 && !s.hidden { bullet(c, mut o, mut f, n, x + pl, y + pt) }
+    for i in m.items..painted.items { o.items[i].h = h }
+    if o.pend.len() > m.pend && (s.pos != .Static || s.moved) {
+        place_pending(c, mut o, mut f, m.pend, x + s.border(3), y + s.border(0), w - s.border(1) - s.border(3), h - s.border(0) - s.border(2), false, false)
+    }
+    // Fixed boxes are ordered inside this layer
+    if o.pend.len() > m.pend && layer(s) { place_pending(c, mut o, mut f, m.pend, 0.0, 0.0, c.vw, c.vh, false, true) }
+    if s.roll && !s.root && my_clip != keep_clip && h > 20.0 && w > 20.0 && inner + pt + pb > h + 1.0 {
+        let most = inner + pt + pb - h
+        o.rolls.insert(n, most)
+        let off = std.num.min(c.rolls.lookup(n) ?? 0.0, most)
+        o.shift(within, 0.0, 0.0 - off)
+        // A thin scroll indicator
+        let room = h - s.border(0) - s.border(2)
+        let tall = std.num.max(room * h / (h + most), 24.0)
+        if !s.hidden { o.push(Item { kind: .Rect, x: x + w - s.border(1) - 6.0, y: y + s.border(0) + (room - tall) * off / most, w: 4.0, h: tall, node: n, radius: 2.0, color: 0x66808080, bar: true }) }
+    }
+    if my_clip != keep_clip {
+        let at = my_clip.to_u64() - 1
+        o.clips[at].h = std.num.max(h - s.border(0) - s.border(2), 0.0)
+        o.clips[at].radius = std.num.max(s.radius.px + s.radius.pct * std.num.min(w, h) - s.border(0), 0.0)
+        o.clip = keep_clip
+    }
+    if (c.trace || ((tag == "a" || tag == "button" || tag == "summary" || tag == "label") && !s.hidden)) { o.items.insert(painted.items, Item { kind: .Hit, x, y, w, h, node: n, clip: keep_clip, probe: tag != "a" && tag != "button" && tag != "summary" && tag != "label" }) catch { _ => () } }
+    finish(c, mut o, n, m, x, y, w, h)
+    if s.scale != 1.0 { o.scale(m, x + w / 2.0, y + h / 2.0, s.scale) }
+    if s.turn != 0.0 { o.turn(m, x + w / 2.0, y + h / 2.0, s.turn) }
+    if s.moved { o.shift(m, s.move_x.px + s.move_x.pct * w, s.move_y.px + s.move_y.pct * h) }
+    Size { w, h }
+}
+
+/// The combined color matrix (3x4), with b applied second.
+priv fn chain(a: [f32; 12], b: [f32; 12]) -> [f32; 12] {
+    let r: [f32; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..3 {
+        for j in 0..4 {
+            for k in 0..3 { r[i * 4 + j] += b[i * 4 + k] * a[k * 4 + j] }
+            if j == 3 { r[i * 4 + 3] += b[i * 4 + 3] }
+        }
+    }
+    r
+}
+
+/// CSS filter functions: (matrix, opacity). blur and drop-shadow are ignored.
+priv fn filter_of(v: str) -> ([f32; 12], f32) {
+    let m: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    let clear: f32 = 1.0
+    let s = crimson.text.lower(v)
+    let i: u64 = 0
+    while i < s.len() {
+        let a = std.text.find_from(s, "(", i) catch { _ => { break } }
+        // Nested brackets (drop-shadow(... rgb())) are balanced
+        let e = a + 1
+        let deep: u32 = 1
+        while e < s.len() {
+            if s.byte(e) == '(' { deep += 1 } else if s.byte(e) == ')' { deep -= 1 }
+            if deep == 0 { break }
+            e += 1
+        }
+        let name = "${s[i..a].trim()}"
+        let arg = "${s[std.num.min(a + 1, e)..e].trim()}"
+        i = std.num.min(e + 1, s.len())
+        let (n, used) = crimson.text.number(if arg.starts_with(".") { "0$arg" } else { arg }, 0)
+        let x: f32 = if used == 0 { 1.0 } else if arg.ends_with("%") { n.to_f32() / 100.0 } else { n.to_f32() }
+        let one = std.num.min(std.num.max(x, 0.0), 1.0)
+        let k: [f32; 12] = match name {
+            "invert" => [1.0 - 2.0 * one, 0.0, 0.0, one, 0.0, 1.0 - 2.0 * one, 0.0, one, 0.0, 0.0, 1.0 - 2.0 * one, one],
+            "brightness" => [x, 0.0, 0.0, 0.0, 0.0, x, 0.0, 0.0, 0.0, 0.0, x, 0.0],
+            "contrast" => [x, 0.0, 0.0, 0.5 - 0.5 * x, 0.0, x, 0.0, 0.5 - 0.5 * x, 0.0, 0.0, x, 0.5 - 0.5 * x],
+            "grayscale" | "saturate" => {
+                let q = if name == "grayscale" { 1.0 - one } else { x }
+                [0.213 + 0.787 * q, 0.715 - 0.715 * q, 0.072 - 0.072 * q, 0.0, 0.213 - 0.213 * q, 0.715 + 0.285 * q, 0.072 - 0.072 * q, 0.0, 0.213 - 0.213 * q, 0.715 - 0.715 * q, 0.072 + 0.928 * q, 0.0]
+            }
+            "sepia" => {
+                let q = 1.0 - one
+                [0.393 + 0.607 * q, 0.769 - 0.769 * q, 0.189 - 0.189 * q, 0.0, 0.349 - 0.349 * q, 0.686 + 0.314 * q, 0.168 - 0.168 * q, 0.0, 0.272 - 0.272 * q, 0.534 - 0.534 * q, 0.131 + 0.869 * q, 0.0]
+            }
+            "hue-rotate" => {
+                let d: f32 = if used == 0 { 0.0 } else if arg.ends_with("grad") { n.to_f32() * 0.015707964 } else if arg.ends_with("rad") { n.to_f32() } else if arg.ends_with("turn") { n.to_f32() * 6.2831855 } else { n.to_f32() * 0.017453292 }
+                let (co, si) = (std.f32.cos(d), std.f32.sin(d))
+                [0.213 + co * 0.787 - si * 0.213, 0.715 - co * 0.715 - si * 0.715, 0.072 - co * 0.072 + si * 0.928, 0.0,
+                    0.213 - co * 0.213 + si * 0.143, 0.715 + co * 0.285 + si * 0.14, 0.072 - co * 0.072 - si * 0.283, 0.0,
+                    0.213 - co * 0.213 - si * 0.787, 0.715 - co * 0.715 + si * 0.715, 0.072 + co * 0.928 + si * 0.072, 0.0]
+            }
+            "opacity" => {
+                clear *= one
+                continue
+            }
+            _ => { continue }
+        }
+        m = chain(m, k)
+    }
+    (m, clear)
+}
+
+/// Applies a filter to the colors of an element and what is in it; images are filtered while painting.
+priv fn strain(mut o: Out, from: u64, v: str) {
+    let (m, clear) = filter_of(v)
+    let t = crimson.paint.Tint { m: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    for i in 0..12 { t.m[i] = (std.num.min(std.num.max(m[i], -60.0), 60.0) * 65536.0).round().to_i32() }
+    let same = m[0] == 1.0 && m[5] == 1.0 && m[10] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[3] == 0.0 && m[7] == 0.0 && m[11] == 0.0
+    // Images with an inner filter: old filter index -> combined index
+    let made: Vec<(u32, u32)> = []
+    for i in from..o.items.len() {
+        o.items[i].opacity *= clear
+        if same { continue }
+        if o.items[i].kind == .Image {
+            let was = o.items[i].tint
+            let at: u32 = 0
+            for q in made { if q.0 == was { at = q.1 } }
+            if at == 0 {
+                let w = t
+                if was > 0 {
+                    let a = o.tints[was.to_u64() - 1]
+                    let p: [f32; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                    for k in 0..12 { p[k] = a.m[k].to_f32() / 65536.0 }
+                    let z = chain(p, m)
+                    for k in 0..12 { w.m[k] = (std.num.min(std.num.max(z[k], -60.0), 60.0) * 65536.0).round().to_i32() }
+                }
+                o.tints.push(w)
+                at = o.tints.len().to_u32()
+                made.push((was, at))
+            }
+            o.items[i].tint = at
+            continue
+        }
+        if o.items[i].color != 0 { o.items[i].color = t.of(o.items[i].color) }
+        if o.items[i].color2 != 0 { o.items[i].color2 = t.of(o.items[i].color2) }
+        for k in 0..4 { if o.items[i].bc[k] != 0 { o.items[i].bc[k] = t.of(o.items[i].bc[k]) } }
+    }
+}
+
+/// Positioned elements: place the absolute boxes inside, shift and layer.
+/// Does the element make its own layer (stacking context)?
+priv fn layer(s: crimson.style.Style) -> bool { (s.pos != .Static && s.layered) || s.pos == .Fixed || s.sticky || s.opacity < 1.0 || s.moved || s.isolate }
+
+priv fn finish(c: Input, mut o: Out, n: u32, m: Mark, x: f32, y: f32, w: f32, h: f32) {
+    let s = sty(c, n)
+    let _ = (x, y, w, h)
+    if !s.filter.is_empty() { strain(mut o, m.items, s.filter) }
+    if s.opacity < 1.0 { for i in m.items..o.items.len() { o.items[i].opacity *= s.opacity } }
+    if s.pos == .Static && !layer(s) { return }
+    if !layer(s) {
+        // A positioned box without z-index: the layers inside are ordered together with those outside
+        for i in m.items..o.items.len() { if o.items[i].z == 0 { o.items[i].z = 1 } }
+        return
+    }
+    let zi = std.num.min(std.num.max(s.z, -1000000), 1000000)
+    let z = if zi < 0 { zi * 2 } else { zi * 2 + 1 }
+    o.stack(m.items, z)
+}
+
+priv fn relative_shift(c: Input, mut o: Out, n: u32, m: Mark, cw: f32, ch: f32) {
+    let s = sty(c, n)
+    if s.pos != .Relative || s.sticky { return }
+    let dx: f32 = if !s.inset[3].auto { s.inset[3].resolve(cw) } else if !s.inset[1].auto { 0.0 - s.inset[1].resolve(cw) } else { 0.0 }
+    let dy: f32 = if !s.inset[0].auto { s.inset[0].resolve(std.num.max(ch, 0.0)) } else if !s.inset[2].auto { 0.0 - s.inset[2].resolve(std.num.max(ch, 0.0)) } else { 0.0 }
+    o.shift(m, dx, dy)
+}
+
+
+// ---------------------------------------------------------------- multiple columns
+
+/// Unbreakable piece: a column break is only possible between two pieces.
+@derive(Copy)
+priv struct Piece { top: f32, bottom: f32 }
+
+/// The list item the element is in, or the element itself.
+priv fn piece_of(c: Input, n: u32, top: u32) -> u32 {
+    let k = n
+    let best = n
+    while k != crimson.dom.NONE && k != top {
+        if sty(c, k).display == .ListItem { best = k }
+        k = c.doc.nodes[k.to_u64()].parent
+    }
+    best
+}
+
+/// Flows the content narrow, then splits it into columns of equal height; returns the height of the tallest one.
+priv fn columns(c: Input, mut o: Out, mut f: crimson.font.Fonts, n: u32, x: f32, y: f32, w: f32) -> f32 needs { crimson.font.Native } {
+    let s = sty(c, n)
+    let gap = if s.col_gap.px > 0.0 { s.col_gap.px } else { s.size }
+    let cnt: u64 = if s.col_w > 0.0 { std.num.max(((w + gap) / (s.col_w + gap)).to_u64(), 1) } else { s.col_n.to_u64() }
+    if s.col_n > 0 { cnt = std.num.min(cnt, s.col_n.to_u64()) }
+    let cw = (w - gap * (cnt - 1).to_f32()) / cnt.to_f32()
+    let m = o.mark()
+    let h = flow(c, mut o, mut f, n, x, y, cw, -1.0, true, true)
+    if cnt < 2 || h <= 0.0 { return h }
+    // Pieces: items of the same list item together, overlapping ones merged
+    let spans: Map<u32, Piece> = Map.new()
+    for i in m.items..o.items.len() {
+        let it = o.items[i]
+        if it.kind != .Text && it.kind != .Image && it.kind != .Border { continue }
+        let key = piece_of(c, it.node, n)
+        let old = spans.get_cloned(key) ?? Piece { top: it.y, bottom: it.y }
+        spans.insert(key, Piece { top: std.num.min(old.top, it.y), bottom: std.num.max(old.bottom, it.y + it.h) })
+    }
+    let list: Vec<Piece> = []
+    for k in spans.keys_view() { if spans.get_cloned(k) is .Some(p) { list.push(p) } }
+    list.sort_by { a, b => (a.top * 8.0).to_i64().cmp((b.top * 8.0).to_i64()) }
+    let v: Vec<Piece> = []
+    for p in list {
+        let e = v.len()
+        if e > 0 && p.top < v[e - 1].bottom - 0.5 { v[e - 1].bottom = std.num.max(v[e - 1].bottom, p.bottom) } else { v.push(p) }
+    }
+    if v.len() < 2 { return h }
+    // The shortest column height that fits
+    let lo = h / cnt.to_f32()
+    let hi = h
+    for p in v { lo = std.num.max(lo, p.bottom - p.top) }
+    for _round in 0..24 {
+        if hi - lo < 0.5 { break }
+        let mid = (lo + hi) / 2.0
+        if column_starts(v, mid, y).len() <= cnt { hi = mid } else { lo = mid }
+    }
+    let starts = column_starts(v, hi, y)
+    let tall: f32 = 0.0
+    for i in 0..starts.len() { tall = std.num.max(tall, (if i + 1 < starts.len() { starts[i + 1] } else { y + h }) - starts[i]) }
+    for i in m.items..o.items.len() {
+        let q = column_at(starts, o.items[i].y + std.num.min(o.items[i].h, 4.0) / 2.0)
+        if q == 0 { continue }
+        o.items[i].x += (cw + gap) * q.to_f32()
+        o.items[i].y -= starts[q] - y
+        o.items[i].base -= starts[q] - y
+    }
+    for i in m.clips..o.clips.len() {
+        let q = column_at(starts, o.clips[i].y + 1.0)
+        o.clips[i].x += (cw + gap) * q.to_f32()
+        o.clips[i].y -= starts[q] - y
+    }
+    tall
+}
+
+/// Where columns of height `h` start.
+priv fn column_starts(v: Vec<Piece>, h: f32, y: f32) -> Vec<f32> {
+    let out: Vec<f32> = [y]
+    for i in 1..v.len() { if v[i].bottom - out[out.len() - 1] > h + 0.05 { out.push(v[i].top) } }
+    out
+}
+
+priv fn column_at(starts: Vec<f32>, y: f32) -> u64 {
+    let q: u64 = 0
+    for i in 1..starts.len() { if y >= starts[i] - 0.5 { q = i } }
+    q
+}
+
+// ---------------------------------------------------------------- normal flow
+
+priv fn combine(a: f32, b: f32) -> f32 {
+    if a >= 0.0 && b >= 0.0 { std.num.max(a, b) } else if a < 0.0 && b < 0.0 { std.num.min(a, b) } else { a + b }
+}
+
+/// Top/bottom margin combined with the overflowing margin of the first/last block child in the flow.
+priv fn edge_margin(c: Input, n: u32, top: bool, cw: f32, depth: u32) -> f32 {
+    let s = sty(c, n)
+    let i: u64 = if top { 0 } else { 2 }
+    let own = s.margin[i].resolve(cw)
+    if depth > 30 || (s.display != .Block && s.display != .ListItem) || s.clip || s.root || s.float != .None || out_of_flow(s) { return own }
+    if is_replaced(c.doc.nodes[n.to_u64()].tag) { return own }
+    if s.padding[i].resolve(cw) > 0.0 || s.border(i) > 0.0 { return own }
+    if !top && !(s.h.auto && s.min_h.auto) { return own }
+    let kids = c.doc.nodes[n.to_u64()].kids.view_of()
+    let cnt = kids.len()
+    for q in 0..cnt {
+        let kid = kids[if top { q } else { cnt - 1 - q }]
+        if is_text(c, kid) {
+            if is_blank(c.doc.nodes[kid.to_u64()].text) { continue }
+            return own
+        }
+        let ks = sty(c, kid)
+        if ks.display == .None || out_of_flow(ks) || ks.float != .None { continue }
+        if ks.display == .Block || ks.display == .ListItem { return combine(own, edge_margin(c, kid, top, cw, depth + 1)) }
+        if blockish(ks) { return combine(own, ks.margin[i].resolve(cw)) }
+        if (ks.display == .Inline || ks.display == .Contents) && has_block(c, kid, 0) { return combine(own, inner_margin(c, kid, top, cw, depth + 1)) }
+        return own
+    }
+    own
+}
+
+/// Margin of the first/last block inside an inline element.
+priv fn inner_margin(c: Input, n: u32, top: bool, cw: f32, depth: u32) -> f32 {
+    let kids = c.doc.nodes[n.to_u64()].kids.view_of()
+    let cnt = kids.len()
+    for q in 0..cnt {
+        let kid = kids[if top { q } else { cnt - 1 - q }]
+        if is_text(c, kid) {
+            if is_blank(c.doc.nodes[kid.to_u64()].text) { continue }
+            return 0.0
+        }
+        let ks = sty(c, kid)
+        if ks.display == .None || out_of_flow(ks) || ks.float != .None { continue }
+        if blockish(ks) { return edge_margin(c, kid, top, cw, depth) }
+        return if depth < 30 && (ks.display == .Inline || ks.display == .Contents) && has_block(c, kid, 0) { inner_margin(c, kid, top, cw, depth + 1) } else { 0.0 }
+    }
+    0.0
+}
+
+/// Block flow; returns the content height. keep_top/keep_bottom: the first/last margin stays inside the box.
+priv fn flow(c: Input, mut o: Out, mut f: crimson.font.Fonts, n: u32, x: f32, y: f32, w: f32, h: f32, keep_top: bool, keep_bottom: bool) -> f32 needs { crimson.font.Native } {
+    let st = Flow { cy: y, margin: 0.0, first: true, g: Gather {} }
+    flow_kids(c, mut o, mut f, n, n, x, w, h, keep_top, mut st)
+    flush(c, mut o, mut f, n, x, w, h, mut st)
+    let tail = if keep_bottom { st.margin } else { 0.0 }
+    std.num.max(st.cy + tail - y, 0.0)
+}
+
+priv struct Flow { cy: f32, margin: f32, first: bool, g: Gather }
+
+priv fn flush(c: Input, mut o: Out, mut f: crimson.font.Fonts, owner: u32, x: f32, w: f32, h: f32, mut st: Flow) needs { crimson.font.Native } {
+    if st.g.toks.is_empty() {
+        st.g = Gather {}
+        return
+    }
+    let solid = false
+    for t in st.g.toks { if t.kind == .Word || t.kind == .Atom || t.kind == .Break || t.w > 0.0 { solid = true } }
+    let g = std.mem.replace(mut st.g, Gather {})
+    let at = if solid { st.cy + st.margin } else { st.cy + std.num.max(st.margin, 0.0) }
+    o.room_h = h
+    let used = inline_run(c, mut o, mut f, owner, move g, x, at, w)
+    if solid {
+        st.cy = at + used
+        st.margin = 0.0
+        st.first = false
+    }
+}
+
+priv fn flow_kids(c: Input, mut o: Out, mut f: crimson.font.Fonts, owner: u32, n: u32, x: f32, w: f32, h: f32, keep_top: bool, mut st: Flow) needs { crimson.font.Native } {
+    for kid in c.doc.nodes[n.to_u64()].kids {
+        let ks = sty(c, kid)
+        if ks.display == .None { continue }
+        if is_text(c, kid) {
+            gather(c, mut o, mut f, mut st.g, kid, w)
+            continue
+        }
+        if out_of_flow(ks) {
+            gather(c, mut o, mut f, mut st.g, kid, w)
+            continue
+        }
+        let inline = ks.display == .Inline || ks.display == .Contents
+        if !blockish(ks) && !(inline && has_block(c, kid, 0) && !is_replaced(c.doc.nodes[kid.to_u64()].tag)) {
+            gather(c, mut o, mut f, mut st.g, kid, w)
+            continue
+        }
+        if ks.float != .None {
+            let pending = false
+            for t in st.g.toks { if t.kind == .Word || t.kind == .Atom { pending = true } }
+            if pending { gather(c, mut o, mut f, mut st.g, kid, w) } else {
+                flush(c, mut o, mut f, owner, x, w, h, mut st)
+                place_float(c, mut o, mut f, kid, x, x + w, st.cy + std.num.max(st.margin, 0.0), h)
+            }
+            continue
+        }
+        flush(c, mut o, mut f, owner, x, w, h, mut st)
+        if inline {
+            // An inline element with a block inside: its children join the same flow
+            flow_kids(c, mut o, mut f, owner, kid, x, w, h, keep_top, mut st)
+            flush(c, mut o, mut f, owner, x, w, h, mut st)
+            continue
+        }
+        let top = edge_margin(c, kid, true, w, 0)
+        let gap = if st.first && !keep_top { 0.0 } else if st.first { top } else { combine(st.margin, top) }
+        let by = st.cy + gap
+        if ks.clear != .None { by = o.clear_y(ks.clear, by) }
+        let ml = ks.margin[3].resolve(w)
+        let mr = ks.margin[1].resolve(w)
+        let bx = x + ml
+        let avail = w
+        // Tables, flex boxes and boxes with clipped overflow squeeze in beside floats
+        let beside = ks.display == .Table || ks.display == .Flex || ks.display == .Grid || ks.clip || ks.root
+        if beside && o.floats.len() > 0 {
+            let (l, r) = o.bounds(by, 1.0, x, x + w)
+            if r - l < w && r - l > 60.0 {
+                bx = l + ml
+                avail = r - l
+            }
+        }
+        let fw: f32 = -1.0
+        if ks.display == .Table {
+            fw = fit_width(c, mut o, mut f, kid, avail - ml - mr, w)
+        } else if ks.fit != 0 { fw = fit_width(c, mut o, mut f, kid, avail - ml - mr, w) } else if avail < w && ks.w.auto { fw = std.num.max(avail - ml - mr, 0.0) }
+        let m = o.mark()
+        let sz = layout_box(c, mut o, mut f, kid, bx, by, w, h, fw, -1.0)
+        // Automatic side margins center
+        let free = avail - sz.w - ml - mr
+        if free > 0.0 {
+            let dx: f32 = if ks.margin[3].auto && ks.margin[1].auto { free / 2.0 } else if ks.margin[3].auto { free } else if legacy_center(c, n) && !ks.w.auto || (ks.display == .Table && legacy_center(c, n)) { free / 2.0 } else { 0.0 }
+            o.shift(m, dx, 0.0)
+        }
+        relative_shift(c, mut o, kid, m, w, h)
+        let bottom = edge_margin(c, kid, false, w, 0)
+        if sz.h < 0.01 && ks.h.auto {
+            // Empty block: its margins pass through it
+            st.margin = if st.first && !keep_top { 0.0 } else { combine(gap, bottom) }
+            st.cy = by - (if st.first && !keep_top { 0.0 } else { gap })
+            if gap == 0.0 { st.cy = by }
+            continue
+        }
+        st.cy = by + sz.h
+        st.margin = bottom
+        st.first = false
+    }
+}
+
+priv fn legacy_center(c: Input, n: u32) -> bool { c.doc.nodes[n.to_u64()].tag == "center" || (c.doc.attr_or(n, "align", "") == "center" && c.doc.nodes[n.to_u64()].tag != "table") }
+
+// ---------------------------------------------------------------- positioned boxes
+
+/// Lays out waiting absolute boxes against the inner area (x, y, w, h) of their containing block.
+priv fn place_pending(c: Input, mut o: Out, mut f: crimson.font.Fonts, from: u64, x: f32, y: f32, w: f32, h: f32, root: bool, pins: bool) needs { crimson.font.Native } {
+    let todo: Vec<Pend> = []
+    while o.pend.len() > from {
+        let p = o.pend.pop() catch { _ => break }
+        todo.push(p)
+    }
+    let i = todo.len()
+    let later: Vec<Pend> = []
+    let steps: u64 = 0
+    while i > 0 {
+        i -= 1
+        let p = todo[i]
+        let s = sty(c, p.node)
+        let fixed = s.pos == .Fixed
+        if if pins { !fixed || (s.inset[0].auto && s.inset[2].auto) || (s.inset[1].auto && s.inset[3].auto) } else { fixed && !root } {
+            later.push(p)
+            continue
+        }
+        steps += 1
+        let bx = if fixed { 0.0 } else { x }
+        let by = if fixed { 0.0 } else { y }
+        let bw = if fixed { c.vw } else { w }
+        let bh = if fixed { c.vh } else { h }
+        let t = s.inset[0]
+        let r = s.inset[1]
+        let b = s.inset[2]
+        let l = s.inset[3]
+        let mt = s.margin[0].resolve(bw)
+        let mr = s.margin[1].resolve(bw)
+        let mb = s.margin[2].resolve(bw)
+        let ml = s.margin[3].resolve(bw)
+        let rep = is_replaced(c.doc.nodes[p.node.to_u64()].tag)
+        let room = std.num.max(bw - l.resolve(bw) - r.resolve(bw) - ml - mr, 0.0)
+        let fw = if s.w.auto && s.fit == 0 && !l.auto && !r.auto && !rep { clamp_w(s, room, bw, 0.0) } else { fit_width(c, mut o, mut f, p.node, room, bw) }
+        let fh: f32 = if s.h.auto && !t.auto && !b.auto && !rep { clamp_h(s, std.num.max(bh - t.resolve(bh) - b.resolve(bh) - mt - mb, 0.0), bh, 0.0) } else { -1.0 }
+        let m = o.mark()
+        let keep = std.mem.replace(mut o.floats, [])
+        let kc = o.clip
+        if fixed { o.clip = 0 }
+        let sz = layout_box(c, mut o, mut f, p.node, 0.0, 0.0, bw, bh, fw, fh)
+        o.clip = kc
+        o.floats = move keep
+        let px = if !l.auto && !r.auto && s.margin[1].auto && s.margin[3].auto { bx + l.resolve(bw) + std.num.max(bw - l.resolve(bw) - r.resolve(bw) - sz.w, 0.0) / 2.0 } else if !l.auto { bx + l.resolve(bw) + ml } else if !r.auto { bx + bw - r.resolve(bw) - mr - sz.w } else { p.x + ml }
+        let py = if !t.auto && !b.auto && s.margin[0].auto && s.margin[2].auto { by + t.resolve(bh) + std.num.max(bh - t.resolve(bh) - b.resolve(bh) - sz.h, 0.0) / 2.0 } else if !t.auto { by + t.resolve(bh) + mt } else if !b.auto { by + bh - b.resolve(bh) - mb - sz.h } else { p.y + mt }
+        // A box without a given place follows the alignment of its flex container
+        let up = c.doc.nodes[p.node.to_u64()].parent
+        if up != crimson.dom.NONE && !fixed && t.auto && b.auto {
+            let q = sty(c, up)
+            if (q.display == .Flex || q.display == .InlineFlex) && q.row && q.pos != .Static {
+                let p0 = q.padding[0].resolve(bw)
+                let gap = bh - p0 - q.padding[2].resolve(bw) - sz.h - mt - mb
+                py = match align_for(c, p.node, q.items) { .Center => by + p0 + mt + gap / 2.0, .End => by + p0 + mt + gap, _ => py }
+            }
+        }
+        o.shift(m, px, py)
+        if fixed {
+            for q in m.items..o.items.len() { o.items[q].fixed = true }
+            for q in m.clips..o.clips.len() { o.clips[q].fixed = true }
+        }
+        // New ones that come out of a fixed box (nested fixed)
+        while root && o.pend.len() > m.pend && steps < 2000 {
+            let q = o.pend.pop() catch { _ => break }
+            todo[i] = q
+            i += 1
+            break
+        }
+    }
+    for p in later { o.pend.push(p) }
+}
+
+/// Height of a box at a given width; leaves no output and remembers the result.
+priv fn measure(c: Input, mut o: Out, mut f: crimson.font.Fonts, n: u32, cw: f32, ch: f32, fw: f32) -> f32 needs { crimson.font.Native } {
+    let key = (n.to_u64() << 32) | ((fw * 8.0).to_u32() & 0xffffff).to_u64() | (if ch >= 0.0 { 0x80000000 } else { 0 })
+    if o.heights.get_cloned(key) is .Some(h) { return h }
+    let m = o.mark()
+    let kc = o.clip
+    let keep = std.mem.replace(mut o.floats, [])
+    let sz = layout_box(c, mut o, mut f, n, 0.0, 0.0, cw, ch, fw, -1.0)
+    o.floats = move keep
+    o.clip = kc
+    o.reset(m)
+    o.heights.insert(key, sz.h)
+    sz.h
+}
+
+// ---------------------------------------------------------------- flex
+
+@derive(Copy)
+priv struct Flexed { n: u32, order: i32, base: f32, min: f32, max: f32, main: f32, m0: f32, m1: f32, c0: f32, c1: f32, frozen: bool = false }
+
+/// Collects the children: empty text is skipped, display:contents is flattened.
+priv fn members(c: Input, mut o: Out, n: u32, x: f32, y: f32, mut out: Vec<u32>) {
+    for k in c.doc.nodes[n.to_u64()].kids {
+        let s = sty(c, k)
+        if s.display == .None { continue }
+        if is_text(c, k) {
+            if !is_blank(c.doc.nodes[k.to_u64()].text) { out.push(k) }
+            continue
+        }
+        if out_of_flow(s) {
+            o.pend.push(Pend { node: k, x, y })
+            continue
+        }
+        if s.display == .Contents { members(c, mut o, k, x, y, mut out) } else { out.push(k) }
+    }
+}
+
+priv fn mg(q: crimson.style.Style, text: bool, i: u64, w: f32) -> f32 { if text { 0.0 } else { q.margin[i].resolve(w) } }
+
+/// Width along the tracks from start to end.
+priv fn across(xs: Vec<f32>, ws: Vec<f32>, col: u64, cs: u64) -> f32 { xs[col + cs - 1] + ws[col + cs - 1] - xs[col] }
+
+priv fn align_for(c: Input, n: u32, items: crimson.style.Align) -> crimson.style.Align {
+    if is_text(c, n) { return items }
+    let s = sty(c, n)
+    if s.self_align == .Auto { items } else { s.self_align }
+}
+
+/// Distributes the free space by the grow/shrink factors.
+priv fn resolve_flex(c: Input, mut v: Vec<Flexed>, from: u64, to: u64, room: f32) {
+    let used: f32 = 0.0
+    for i in from..to { used += v[i].main + v[i].m0 + v[i].m1 }
+    let growing = used < room
+    for i in from..to { v[i].main = v[i].base }
+    for _round in 0..12 {
+        let free = room
+        let weight: f32 = 0.0
+        for i in from..to {
+            free -= v[i].m0 + v[i].m1 + (if v[i].frozen { v[i].main } else { v[i].base })
+            if !v[i].frozen {
+                let s = sty(c, v[i].n)
+                weight += if is_text(c, v[i].n) { if growing { 0.0 } else { v[i].base } } else if growing { s.grow } else { s.shrink * v[i].base }
+            }
+        }
+        if weight <= 0.0 || (growing && free <= 0.0) || (!growing && free >= 0.0) { break }
+        if growing && weight < 1.0 { free *= weight }
+        let changed = false
+        for i in from..to {
+            if v[i].frozen { continue }
+            let s = sty(c, v[i].n)
+            let k = if is_text(c, v[i].n) { if growing { 0.0 } else { v[i].base } } else if growing { s.grow } else { s.shrink * v[i].base }
+            let want = v[i].base + free * k / weight
+            let got = std.num.max(std.num.min(want, v[i].max), v[i].min)
+            v[i].main = got
+            if got != want {
+                v[i].frozen = true
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    for i in from..to { v[i].main = std.num.max(std.num.min(v[i].main, v[i].max), v[i].min) }
+}
+
+/// justify-content: (initial offset, extra gap between items)
+/// Main axis alignment: "flex-start" goes to the opposite end in reverse direction, "start" always to the beginning.
+priv fn along(s: crimson.style.Style, free: f32, count: u64) -> (f32, f32) {
+    if s.reverse && s.just_abs && s.justify == .Start { return (0.0, 0.0) }
+    if s.reverse && !s.just_abs && s.justify == .End { return (0.0, 0.0) }
+    spread(s.justify, free, count, s.reverse)
+}
+
+priv fn spread(a: crimson.style.Align, free: f32, count: u64, reverse: bool) -> (f32, f32) {
+    if free <= 0.0 && a != .Center && a != .End { return (0.0, 0.0) }
+    let n = count.to_f32()
+    match a {
+        .Center => (free / 2.0, 0.0),
+        .End => (free, 0.0),
+        .Between => if count > 1 { (0.0, free / (n - 1.0)) } else { (0.0, 0.0) },
+        .Around => (free / n / 2.0, free / n),
+        .Evenly => (free / (n + 1.0), free / (n + 1.0)),
+        _ => (if reverse { free } else { 0.0 }, 0.0),
+    }
+}
+
+priv fn flex(c: Input, mut o: Out, mut f: crimson.font.Fonts, n: u32, x: f32, y: f32, w: f32, h: f32, min_h: f32) -> f32 needs { crimson.font.Native } {
+    let s = sty(c, n)
+    let kids: Vec<u32> = []
+    members(c, mut o, n, x, y, mut kids)
+    let v: Vec<Flexed> = []
+    for k in kids {
+        let t = is_text(c, k)
+        let q = sty(c, k)
+        let pb = if t { 0.0 } else if s.row { q.padding[1].resolve(w) + q.padding[3].resolve(w) + q.border(1) + q.border(3) } else { q.padding[0].resolve(w) + q.padding[2].resolve(w) + q.border(0) + q.border(2) }
+        let ex = if q.border_box { 0.0 } else { pb }
+        if s.row {
+            let z = pref(c, mut o, mut f, k)
+            let base = if t { z.h } else if !q.basis.auto { std.num.max(q.basis.resolve(w) + ex, pb) } else { fit_width(c, mut o, mut f, k, HUGE, w) }
+            let min = if t { z.w } else if !q.min_w.auto { q.min_w.resolve(w) + ex } else if q.clip && !is_replaced(c.doc.nodes[k.to_u64()].tag) { pb } else if !q.w.auto { std.num.min(z.w, q.w.resolve(w) + ex) } else { z.w }
+            let max = if t || q.max_w.auto { HUGE } else { q.max_w.resolve(w) + ex }
+            base = std.num.max(std.num.min(base, max), if q.min_w.auto { 0.0 } else { min })
+            v.push(Flexed { n: k, order: if t { 0 } else { q.order }, base, min: std.num.min(min, max), max, main: base, m0: mg(q, t, 3, w), m1: mg(q, t, 1, w), c0: mg(q, t, 0, w), c1: mg(q, t, 2, w) })
+        } else {
+            let al = align_for(c, k, s.items)
+            let cross = if t { w } else if al == .Stretch && q.w.auto && q.fit == 0 && !q.margin[1].auto && !q.margin[3].auto && !is_replaced(c.doc.nodes[k.to_u64()].tag) { clamp_w(q, w - mg(q, t, 1, w) - mg(q, t, 3, w), w, q.padding[1].resolve(w) + q.padding[3].resolve(w) + q.border(1) + q.border(3)) } else { fit_width(c, mut o, mut f, k, w - mg(q, t, 1, w) - mg(q, t, 3, w), w) }
+            let natural = measure(c, mut o, mut f, k, w, h, cross)
+            let base = if !t && !q.basis.auto && (q.basis.pct == 0.0 || h >= 0.0) && h >= 0.0 { std.num.max(q.basis.resolve(h) + ex, pb) } else { natural }
+            let min = if !t && !q.min_h.auto { q.min_h.resolve(std.num.max(h, 0.0)) + ex } else if q.clip && !t { pb } else { natural }
+            // In a column c0 carries the cross width
+            v.push(Flexed { n: k, order: if t { 0 } else { q.order }, base, min, max: if t || q.max_h.auto { HUGE } else { q.max_h.resolve(std.num.max(h, 0.0)) + ex }, main: base, m0: mg(q, t, 0, w), m1: mg(q, t, 2, w), c0: cross, c1: 0.0 })
+        }
+    }
+    if v.is_empty() { return 0.0 }
+    v.sort_by { a, b => a.order.cmp(b.order) }
+    if s.reverse { v.reverse() }
+    if !s.row { return flex_column(c, mut o, mut f, s, mut v, x, y, w, h, min_h) }
+    let gap = s.col_gap.resolve(w)
+    let rgap = s.row_gap.resolve(w)
+    let cy = y
+    let i: u64 = 0
+    while i < v.len() {
+        let j = i
+        let sum: f32 = 0.0
+        while j < v.len() {
+            let add = v[j].base + v[j].m0 + v[j].m1 + (if j > i { gap } else { 0.0 })
+            if s.wrap && j > i && sum + add > w + 0.05 { break }
+            sum += add
+            j += 1
+        }
+        let gaps = gap * (j - i - 1).to_f32()
+        resolve_flex(c, mut v, i, j, w - gaps)
+        let single = i == 0 && j == v.len()
+        let used = gaps
+        let autos: f32 = 0.0
+        let line_h: f32 = 0.0
+        let stretch = false
+        for q in i..j {
+            used += v[q].main + v[q].m0 + v[q].m1
+            if is_text(c, v[q].n) { continue }
+            let qs = sty(c, v[q].n)
+            if qs.margin[3].auto { autos += 1.0 }
+            if qs.margin[1].auto { autos += 1.0 }
+            if align_for(c, v[q].n, s.items) == .Stretch && qs.h.auto { stretch = true }
+        }
+        let definite = if single && h >= 0.0 { h } else { -1.0 }
+        if stretch && (j - i > 1 || definite >= 0.0 || min_h > 0.0) {
+            for q in i..j { line_h = std.num.max(line_h, measure(c, mut o, mut f, v[q].n, w, h, v[q].main) + v[q].c0 + v[q].c1) }
+            if single { line_h = std.num.max(line_h, min_h) }
+            if definite >= 0.0 { line_h = definite }
+        }
+        let known = line_h > 0.0
+        let free = w - used
+        let (start, between) = if autos > 0.0 { (ZERO, ZERO) } else { along(s, free, j - i) }
+        let each: f32 = if autos > 0.0 && free > 0.0 { free / autos } else { 0.0 }
+        let cx = x + start
+        let marks: Vec<Mark> = []
+        let sizes: Vec<Size> = []
+        for q in i..j {
+            let k = v[q].n
+            let t = is_text(c, k)
+            let qs = sty(c, k)
+            if !t && qs.margin[3].auto { cx += each }
+            let al = align_for(c, k, s.items)
+            let fh: f32 = if known && !t && al == .Stretch && qs.h.auto && !qs.margin[0].auto && !qs.margin[2].auto && !is_replaced(c.doc.nodes[k.to_u64()].tag) { clamp_h(qs, line_h - v[q].c0 - v[q].c1, h, 0.0) } else { -1.0 }
+            marks.push(o.mark())
+            let keep = std.mem.replace(mut o.floats, [])
+            let sz = layout_box(c, mut o, mut f, k, cx + v[q].m0, cy + v[q].c0, w, h, v[q].main, fh)
+            o.floats = move keep
+            sizes.push(sz)
+            cx += v[q].m0 + v[q].main + v[q].m1 + gap + between
+            if !t && qs.margin[1].auto { cx += each }
+        }
+        marks.push(o.mark())
+        let full: f32 = 0.0
+        for q in 0..sizes.len() { full = std.num.max(full, sizes[q].h + v[i + q].c0 + v[i + q].c1) }
+        if !known { line_h = if definite >= 0.0 { definite } else if single { std.num.max(full, min_h) } else { full } }
+        for q in 0..sizes.len() {
+            let k = v[i + q].n
+            let extra = line_h - sizes[q].h - v[i + q].c0 - v[i + q].c1
+            let qs = sty(c, k)
+            let t = is_text(c, k)
+            let dy: f32 = if !t && qs.margin[0].auto && qs.margin[2].auto { extra / 2.0 } else if !t && qs.margin[0].auto { extra } else {
+                match align_for(c, k, s.items) { .Center => extra / 2.0, .End => extra, _ => 0.0 }
+            }
+            o.shift_range(marks[q], marks[q + 1], 0.0, dy)
+            if !t && qs.pos == .Relative && !qs.sticky { o.shift_range(marks[q], marks[q + 1], rel_x(qs, w), rel_y(qs, h)) }
+        }
+        cy += line_h + rgap
+        i = j
+    }
+    cy - rgap - y
+}
+
+priv fn rel_x(s: crimson.style.Style, w: f32) -> f32 { if !s.inset[3].auto { s.inset[3].resolve(w) } else { 0.0 - s.inset[1].resolve(w) } }
+priv fn rel_y(s: crimson.style.Style, h: f32) -> f32 { if !s.inset[0].auto { s.inset[0].resolve(std.num.max(h, 0.0)) } else { 0.0 - s.inset[2].resolve(std.num.max(h, 0.0)) } }
+
+priv fn flex_column(c: Input, mut o: Out, mut f: crimson.font.Fonts, s: crimson.style.Style, mut v: Vec<Flexed>, x: f32, y: f32, w: f32, h: f32, min_h: f32) -> f32 needs { crimson.font.Native } {
+    let gap = s.row_gap.resolve(w)
+    let gaps = gap * (v.len() - 1).to_f32()
+    let total = gaps
+    let autos: f32 = 0.0
+    for i in 0..v.len() {
+        total += v[i].main + v[i].m0 + v[i].m1
+        if !is_text(c, v[i].n) {
+            let q = sty(c, v[i].n)
+            if q.margin[0].auto { autos += 1.0 }
+            if q.margin[2].auto { autos += 1.0 }
+        }
+    }
+    let room = if h >= 0.0 { h } else { std.num.max(total, min_h) }
+    if h >= 0.0 || min_h > total {
+        resolve_flex(c, mut v, 0, v.len(), room - gaps)
+        total = gaps
+        for i in 0..v.len() { total += v[i].main + v[i].m0 + v[i].m1 }
+    }
+    let free = room - total
+    let (start, between) = if autos > 0.0 { (ZERO, ZERO) } else { along(s, free, v.len()) }
+    let each: f32 = if autos > 0.0 && free > 0.0 { free / autos } else { 0.0 }
+    let cy = y + start
+    for i in 0..v.len() {
+        let k = v[i].n
+        let t = is_text(c, k)
+        let q = sty(c, k)
+        if !t && q.margin[0].auto { cy += each }
+        let ml = if t { 0.0 } else { q.margin[3].resolve(w) }
+        let mr = if t { 0.0 } else { q.margin[1].resolve(w) }
+        let extra = w - v[i].c0 - ml - mr
+        let dx: f32 = if !t && q.margin[3].auto && q.margin[1].auto { extra / 2.0 } else if !t && q.margin[3].auto { extra } else {
+            match align_for(c, k, s.items) { .Center => extra / 2.0, .End => extra, _ => 0.0 }
+        }
+        let m = o.mark()
+        let keep = std.mem.replace(mut o.floats, [])
+        let sz = layout_box(c, mut o, mut f, k, x + ml + dx, cy + v[i].m0, w, h, v[i].c0, if t { -1.0 } else { v[i].main })
+        o.floats = move keep
+        let _ = sz
+        if !t && q.pos == .Relative && !q.sticky { o.shift(m, rel_x(q, w), rel_y(q, h)) }
+        cy += v[i].m0 + v[i].main + v[i].m1 + gap + between
+        if !t && q.margin[2].auto { cy += each }
+    }
+    std.num.max(room, total)
+}
+
+// ---------------------------------------------------------------- grid
+
+@derive(Copy)
+priv struct Track {
+    px: f32 = 0.0
+    fr: f32 = 0.0
+    auto: bool = false
+    /// minmax() has an explicit lower limit: content doesn't enlarge the track
+    set_min: bool = false
+    /// minmax(min, max) with two lengths: the lower limit it can shrink to; -1 none
+    low: f32 = -1.0
+    /// 1: min-content, 2: max-content; doesn't stretch when free space is distributed
+    hug: u8 = 0
+}
+
+priv fn track(raw: str, w: f32, x: crimson.style.Ctx) -> Track {
+    let t = raw.trim()
+    if t.starts_with("minmax(") && t.ends_with(")") {
+        let a = crimson.css.split_top(t[7..t.len() - 1], ',')
+        if a.len() == 2 {
+            let hi = track(a[1], w, x)
+            let lo = track(a[0], w, x)
+            return if hi.fr > 0.0 { Track { px: lo.px, fr: hi.fr, set_min: !lo.auto } } else if hi.auto { Track { px: lo.px, auto: true, set_min: !lo.auto, hug: hi.hug } } else { Track { px: std.num.max(hi.px, lo.px), low: if lo.auto { -1.0 } else { lo.px } } }
+        }
+    }
+    if t.ends_with("fr") {
+        let (v, _) = crimson.text.number(if t.starts_with(".") { "0$t" } else { "$t" }, 0)
+        return Track { fr: std.num.max(v.to_f32(), 0.001) }
+    }
+    if t == "min-content" { return Track { auto: true, hug: 1 } }
+    if t == "max-content" || t.starts_with("fit-content") { return Track { auto: true, hug: 2 } }
+    if crimson.style.parse_len(t, x) is .Some(l) {
+        if !l.auto { return Track { px: std.num.max(l.resolve(w), 0.0) } }
+    }
+    Track { auto: true }
+}
+
+/// Grid track list; repeat(auto-fill/auto-fit) expands to the width, [names] are skipped.
+priv fn tracks(list: str, w: f32, gap: f32, x: crimson.style.Ctx) -> Vec<Track> {
+    let out: Vec<Track> = []
+    for t in crimson.css.split_ws(list) {
+        if t.starts_with("[") { continue }
+        if t.starts_with("repeat(") && t.ends_with(")") {
+            let inner = "${t[7..t.len() - 1]}"
+            let comma = inner.find(",") catch { _ => { continue } }
+            let head = inner[..comma].trim()
+            let unit = tracks(inner[comma + 1..], w, gap, x)
+            if unit.is_empty() { continue }
+            let times: u64 = 1
+            if head.starts_with("auto") {
+                let one: f32 = gap * unit.len().to_f32()
+                for u in unit { one += u.px }
+                times = if one > 1.0 { std.num.max(((w + gap) / one + 0.001).to_u64(), 1) } else { 1 }
+            } else { times = crimson.text.parse_u32(head, 1).to_u64() }
+            for _i in 0..std.num.min(times, 200) { for u in unit { out.push(u) } }
+            continue
+        }
+        out.push(track(t, w, x))
+        if out.len() > 500 { break }
+    }
+    out
+}
+
+/// Placements such as "2 / span 3", "1 / -1": (start, 0-based or -1, span)
+priv fn line_no(t: str, count: u64) -> i64 {
+    let (q, used) = crimson.text.number(t, 0)
+    if used == 0 { 0 } else if q < 0.0 { count.to_i64() + 2 + q.to_i64() } else { q.to_i64() }
+}
+
+priv fn line_span(v: str, count: u64) -> (i64, u64) {
+    let p = crimson.css.split_top(v, '/')
+    let start: i64 = -1
+    let span: u64 = 1
+    if p[0].starts_with("span") { span = std.num.max(crimson.text.parse_u32(p[0][4..], 1), 1).to_u64() } else {
+        let a = line_no(p[0], count)
+        if a > 0 { start = a - 1 }
+    }
+    if p.len() > 1 {
+        if p[1].starts_with("span") { span = std.num.max(crimson.text.parse_u32(p[1][4..], 1), 1).to_u64() } else {
+            let b = line_no(p[1], count)
+            if b > 0 && start >= 0 && b - 1 > start { span = (b - 1 - start).to_u64() }
+        }
+    }
+    (start, std.num.min(span, 500))
+}
+
+@derive(Copy)
+priv struct Placed2 { n: u32, col: u64, row: u64, cs: u64, rs: u64 }
+
+priv fn area_names(areas: str) -> Vec<Vec<str>> {
+    let names: Vec<Vec<str>> = []
+    // Rows can be written without a space: "a b""c d"
+    let i: u64 = 0
+    while i < areas.len() {
+        let b = areas.byte(i)
+        i += 1
+        if b != '"' && b != '\'' { continue }
+        let e = i
+        while e < areas.len() && areas.byte(e) != b { e += 1 }
+        if e > i { names.push(crimson.text.words(areas[i..e])) }
+        i = e + 1
+    }
+    names
+}
+
+/// Places of the children in the grid: fixed ones first, then automatic ones.
+priv fn grid_place(c: Input, kids: Vec<u32>, nc: u64, nrows: u64, names: Vec<Vec<str>>) -> Vec<Placed2> {
+    let used: Set<u64> = Set.new()
+    let v: Vec<Placed2> = []
+    let cur: u64 = 0
+    // Fixed placements first, then the automatic ones
+    for pass in 0..2 {
+        for k in kids {
+            let q = sty(c, k)
+            let t = is_text(c, k)
+            let col: i64 = -1
+            let row: i64 = -1
+            let cs: u64 = 1
+            let rs: u64 = 1
+            if !t {
+                if !q.area.is_empty() && !q.area.contains("/") {
+                    for r in 0..names.len() {
+                        for z in 0..names[r].len() {
+                            if names[r][z] != q.area { continue }
+                            if row < 0 {
+                                row = r.to_i64()
+                                col = z.to_i64()
+                            }
+                            cs = std.num.max(cs, (z.to_i64() - col + 1).to_u64())
+                            rs = (r.to_i64() - row + 1).to_u64()
+                        }
+                    }
+                } else if q.area.contains("/") {
+                    let p = crimson.css.split_top(q.area, '/')
+                    let a = line_span(if p.len() > 2 { "${p[0]} / ${p[2]}" } else { p[0].clone() }, nrows)
+                    let b = line_span(if p.len() > 3 { "${p[1]} / ${p[3]}" } else { p[1].clone() }, nc)
+                    row = a.0
+                    rs = a.1
+                    col = b.0
+                    cs = b.1
+                }
+                if !q.col.is_empty() {
+                    let a = line_span(q.col, nc)
+                    col = a.0
+                    cs = a.1
+                }
+                if !q.grow_row.is_empty() {
+                    let a = line_span(q.grow_row, nrows)
+                    row = a.0
+                    rs = a.1
+                }
+            }
+            cs = std.num.min(cs, nc)
+            if col >= nc.to_i64() { col = nc.to_i64() - 1 }
+            if col >= 0 && col.to_u64() + cs > nc { cs = nc - col.to_u64() }
+            let fixed = row >= 0 && col >= 0
+            if fixed != (pass == 0) { continue }
+            let at: u64 = if row >= 0 { row.to_u64() * nc } else { cur }
+            if !fixed {
+                for _try in 0..20000 {
+                    let r = at / nc
+                    let z = at % nc
+                    let ok = z + cs <= nc && (col < 0 || z == col.to_u64())
+                    if ok {
+                        for a in 0..rs { for b in 0..cs { if used.contains((r + a) * nc + z + b) { ok = false } } }
+                    }
+                    if ok { break }
+                    at += 1
+                }
+                if row < 0 { cur = at + cs }
+            } else { at = row.to_u64() * nc + col.to_u64() }
+            for a in 0..rs { for b in 0..cs { let _ = used.insert((at / nc + a) * nc + at % nc + b) } }
+            v.push(Placed2 { n: k, col: at % nc, row: at / nc, cs, rs })
+        }
+    }
+    v
+}
+
+priv fn grid(c: Input, mut o: Out, mut f: crimson.font.Fonts, n: u32, x: f32, y: f32, w: f32, h: f32, min_h: f32) -> f32 needs { crimson.font.Native } {
+    let s = sty(c, n)
+    let cg = s.col_gap.resolve(w)
+    let rg = s.row_gap.resolve(w)
+    let ctx = crimson.style.Ctx { em: s.size, rem: 16.0, vw: c.vw, vh: c.vh }
+    let cols = tracks(s.cols, w, cg, ctx)
+    let rows = tracks(s.rows, std.num.max(h, 0.0), rg, ctx)
+    let names = area_names(s.areas)
+    for r in names { while cols.len() < r.len() { cols.push(Track { auto: true }) } }
+    if cols.is_empty() { cols.push(Track { fr: 1.0 }) }
+    let nc = cols.len()
+    let kids: Vec<u32> = []
+    members(c, mut o, n, x, y, mut kids)
+    let v = grid_place(c, kids, nc, rows.len(), names)
+    // Column widths
+    let cw: Vec<f32> = []
+    let need: Vec<Size> = Vec.filled(nc, Size {})
+    for p in v {
+        if p.cs != 1 || !(cols[p.col].auto || cols[p.col].fr > 0.0) { continue }
+        let q = sty(c, p.n)
+        let z = pref(c, mut o, mut f, p.n)
+        let m = if is_text(c, p.n) { 0.0 } else { q.margin[1].px + q.margin[3].px }
+        need[p.col] = Size { w: std.num.max(need[p.col].w, if q.clip || !q.min_w.auto { 0.0 } else { z.w + m }), h: std.num.max(need[p.col].h, z.h + m) }
+    }
+    let left = w - cg * (nc - 1).to_f32()
+    let fr: f32 = 0.0
+    let autos: f32 = 0.0
+    for i in 0..nc {
+        let t = cols[i]
+        let v0: f32 = if t.fr > 0.0 { 0.0 } else if t.auto { std.num.max(if t.hug == 1 { need[i].w } else { need[i].h }, t.px) } else { t.px }
+        if t.auto && t.fr == 0.0 { autos += v0 }
+        cw.push(v0)
+        left -= v0
+        fr += t.fr
+    }
+    for i in 0..nc {
+        if left >= 0.0 || cols[i].low < 0.0 { continue }
+        let give = std.num.min(0.0 - left, cw[i] - cols[i].low)
+        cw[i] -= give
+        left += give
+    }
+    if left < 0.0 && autos > 0.0 {
+        // auto columns shrink at most to their content
+        let give = std.num.min(0.0 - left, autos)
+        for i in 0..nc { if cols[i].auto && cols[i].fr == 0.0 { cw[i] = std.num.max(cw[i] - give * cw[i] / autos, if cols[i].set_min { cols[i].px } else { need[i].w }) } }
+    } else if fr > 0.0 {
+        let done: Vec<bool> = Vec.filled(nc, false)
+        for _round in 0..8 {
+            let sum: f32 = 0.0
+            for i in 0..nc { if !done[i] { sum += cols[i].fr } }
+            if sum <= 0.0 { break }
+            let unit = std.num.max(left, 0.0) / std.num.max(sum, 1.0)
+            let hit = false
+            for i in 0..nc {
+                if cols[i].fr == 0.0 || done[i] { continue }
+                let lo = if cols[i].set_min { cols[i].px } else { std.num.max(cols[i].px, need[i].w) }
+                if unit * cols[i].fr < lo {
+                    cw[i] = lo
+                    left -= lo
+                    done[i] = true
+                    hit = true
+                } else { cw[i] = unit * cols[i].fr }
+            }
+            if !hit { break }
+        }
+    } else if left > 0.0 && autos > 0.0 && (s.justify == .Start || s.justify == .Stretch) {
+        let cnt: f32 = 0.0
+        for i in 0..nc { if cols[i].auto && cols[i].hug == 0 { cnt += 1.0 } }
+        if cnt > 0.0 {
+            for i in 0..nc { if cols[i].auto && cols[i].hug == 0 { cw[i] += left / cnt } }
+            left = 0.0
+        }
+    }
+    let (start, between) = if fr == 0.0 && left > 0.0 { spread(s.justify, left, nc, false) } else { (ZERO, ZERO) }
+    let xs: Vec<f32> = []
+    let cx = x + start
+    for i in 0..nc {
+        xs.push(cx)
+        cx += cw[i] + cg + between
+    }
+    // Row heights
+    let nr: u64 = std.num.max(rows.len(), names.len())
+    for p in v { nr = std.num.max(nr, p.row + p.rs) }
+    let rh: Vec<f32> = []
+    for i in 0..nr { rh.push(if i < rows.len() && !rows[i].auto && rows[i].fr == 0.0 { rows[i].px } else { 0.0 }) }
+    let iw: Vec<f32> = []
+    let ih: Vec<f32> = []
+    for p in v {
+        let q = sty(c, p.n)
+        let t = is_text(c, p.n)
+        let room = across(xs, cw, p.col, p.cs)
+        let ml = if t { 0.0 } else { q.margin[1].resolve(room) + q.margin[3].resolve(room) }
+        let mv = if t { 0.0 } else { q.margin[0].resolve(room) + q.margin[2].resolve(room) }
+        let a: f32 = if t || (q.w.auto && q.fit == 0 && !is_replaced(c.doc.nodes[p.n.to_u64()].tag) && !q.margin[1].auto && !q.margin[3].auto) { if t { room } else { clamp_w(q, std.num.max(room - ml, 0.0), room, 0.0) } } else { fit_width(c, mut o, mut f, p.n, room - ml, room) }
+        iw.push(a)
+        let hh = measure(c, mut o, mut f, p.n, room, -1.0, a) + mv
+        ih.push(hh)
+        if p.rs == 1 && (p.row >= rows.len() || rows[p.row].auto || rows[p.row].fr > 0.0) { rh[p.row] = std.num.max(rh[p.row], hh) }
+    }
+    for i in 0..v.len() {
+        let p = v[i]
+        if p.rs < 2 { continue }
+        let sum = rg * (p.rs - 1).to_f32()
+        for r in p.row..p.row + p.rs { sum += rh[r] }
+        if ih[i] > sum { rh[p.row + p.rs - 1] += ih[i] - sum }
+    }
+    let total = if nr > 0 { rg * (nr - 1).to_f32() } else { 0.0 }
+    for r in rh { total += r }
+    let tall_h = std.num.max(h, min_h)
+    let lead: f32 = 0.0
+    let apart: f32 = 0.0
+    if tall_h > total && nr > 0 {
+        // With a definite height fr rows share it, otherwise auto rows; with align-content the rows are aligned
+        let rf: f32 = 0.0
+        for r in rows { rf += r.fr }
+        if rf <= 0.0 && s.pack != .Auto {
+            let (a, b) = spread(s.pack, tall_h - total, nr, false)
+            lead = a
+            apart = b
+        } else {
+            for i in 0..nr {
+                if rf > 0.0 { if i < rows.len() { rh[i] += (tall_h - total) * rows[i].fr / rf } } else if i >= rows.len() || rows[i].auto { rh[i] += (tall_h - total) / nr.to_f32() }
+            }
+        }
+    }
+    let ys: Vec<f32> = []
+    let cy = y + lead
+    for r in rh {
+        ys.push(cy)
+        cy += r + rg + apart
+    }
+    for i in 0..v.len() {
+        let p = v[i]
+        let q = sty(c, p.n)
+        let t = is_text(c, p.n)
+        let room = across(xs, cw, p.col, p.cs)
+        let tall = ys[p.row + p.rs - 1] + rh[p.row + p.rs - 1] - ys[p.row]
+        let mt = if t { 0.0 } else { q.margin[0].resolve(room) }
+        let mb = if t { 0.0 } else { q.margin[2].resolve(room) }
+        let ml = if t { 0.0 } else { q.margin[3].resolve(room) }
+        let al = align_for(c, p.n, s.items)
+        let fh: f32 = if !t && al == .Stretch && q.h.auto && !is_replaced(c.doc.nodes[p.n.to_u64()].tag) { clamp_h(q, std.num.max(tall - mt - mb, 0.0), tall, 0.0) } else { -1.0 }
+        let dy: f32 = match al { .Center => (tall - ih[i]) / 2.0, .End => tall - ih[i], _ => 0.0 }
+        let dx: f32 = if !t && q.margin[1].auto && q.margin[3].auto { std.num.max(room - iw[i], 0.0) / 2.0 } else { 0.0 }
+        let m = o.mark()
+        let keep = std.mem.replace(mut o.floats, [])
+        let _ = layout_box(c, mut o, mut f, p.n, xs[p.col] + ml + dx, ys[p.row] + mt + dy, room, tall, iw[i], fh)
+        o.floats = move keep
+        if !t { relative_shift(c, mut o, p.n, m, room, tall) }
+    }
+    if nr == 0 { 0.0 } else { cy - rg - apart - y }
+}
+
+// ---------------------------------------------------------------- table
+
+@derive(Copy)
+priv struct CellAt { n: u32, row: u64, col: u64, cs: u64, rs: u64 }
+priv struct Shape { rows: Vec<u32> = [], groups: Vec<u32> = [], cells: Vec<CellAt> = [], cols: u64 = 0, extra: Vec<u32> = [] }
+
+priv fn table_rows(c: Input, n: u32, group: u32, mut t: Shape) {
+    for k in c.doc.nodes[n.to_u64()].kids {
+        if is_text(c, k) { continue }
+        let s = sty(c, k)
+        match s.display {
+            .Row => {
+                t.rows.push(k)
+                t.groups.push(group)
+            }
+            .RowGroup => table_rows(c, k, k, mut t),
+            .None => {}
+            _ => if group == crimson.dom.NONE && !out_of_flow(s) { t.extra.push(k) },
+        }
+    }
+}
+
+priv fn table_shape(c: Input, n: u32) -> Shape {
+    let t = Shape {}
+    table_rows(c, n, crimson.dom.NONE, mut t)
+    // Running rowspan per column
+    let busy: Vec<u64> = []
+    for r in 0..t.rows.len() {
+        let col: u64 = 0
+        for k in c.doc.nodes[t.rows[r].to_u64()].kids {
+            if is_text(c, k) || sty(c, k).display == .None { continue }
+            while col < busy.len() && busy[col] > r { col += 1 }
+            let cs = std.num.min(std.num.max(crimson.text.parse_u32(c.doc.attr_or(k, "colspan", "1"), 1), 1), 200).to_u64()
+            let rs = std.num.max(crimson.text.parse_u32(c.doc.attr_or(k, "rowspan", "1"), 1), 1).to_u64()
+            rs = std.num.min(rs, t.rows.len() - r)
+            while busy.len() < col + cs { busy.push(0) }
+            for q in col..col + cs { busy[q] = r + rs }
+            t.cells.push(CellAt { n: k, row: r, col, cs, rs })
+            col += cs
+        }
+    }
+    t.cols = busy.len()
+    t
+}
+
+/// Column (minimum, preferred) widths. With `w` > 0, percentages resolve against it.
+priv fn table_cols(c: Input, mut o: Out, mut f: crimson.font.Fonts, t: Shape, w: f32) -> Vec<Size> needs { crimson.font.Native } {
+    let v: Vec<Size> = Vec.filled(t.cols, Size {})
+    for pass in 0..2 {
+        for q in t.cells {
+            if (q.cs == 1) != (pass == 0) { continue }
+            let z = pref(c, mut o, mut f, q.n)
+            let s = sty(c, q.n)
+            let lo = z.w
+            let hi = z.h
+            if w > 0.0 && s.w.pct > 0.0 && !s.w.auto {
+                hi = std.num.max(s.w.resolve(w), lo)
+            }
+            if q.cs == 1 {
+                v[q.col] = Size { w: std.num.max(v[q.col].w, lo), h: std.num.max(v[q.col].h, hi) }
+                continue
+            }
+            let a: f32 = 0.0
+            let b: f32 = 0.0
+            for k in q.col..q.col + q.cs {
+                a += v[k].w
+                b += v[k].h
+            }
+            for k in q.col..q.col + q.cs {
+                let part = if b > 0.0 { v[k].h / b } else { 1.0 / q.cs.to_f32() }
+                if lo > a { v[k].w += (lo - a) * part }
+                if hi > b { v[k].h += (hi - b) * part }
+            }
+        }
+    }
+    v
+}
+
+/// Lays out the captions at the bottom and returns where they end.
+priv fn captions(c: Input, mut o: Out, mut f: crimson.font.Fonts, xs: Vec<u32>, x: f32, y: f32, w: f32) -> f32 needs { crimson.font.Native } {
+    let cy = y
+    for k in xs {
+        let sz = layout_box(c, mut o, mut f, k, x, cy, w, -1.0, w, -1.0)
+        cy += sz.h
+    }
+    cy
+}
+
+priv fn table(c: Input, mut o: Out, mut f: crimson.font.Fonts, n: u32, x: f32, y0: f32, w: f32) -> f32 needs { crimson.font.Native } {
+    let s = sty(c, n)
+    let y = y0
+    let t = table_shape(c, n)
+    let lows: Vec<u32> = []
+    for k in t.extra {
+        let q = sty(c, k)
+        if !q.caption { continue }
+        if q.cap_low {
+            lows.push(k)
+            continue
+        }
+        let sz = layout_box(c, mut o, mut f, k, x, y, w, -1.0, w, -1.0)
+        y += sz.h
+    }
+    // Children outside the table go on top like rows
+    for k in t.extra {
+        if sty(c, k).caption { continue }
+        let sz = layout_box(c, mut o, mut f, k, x, y, w, -1.0, w, -1.0)
+        y += sz.h
+    }
+    if t.cols == 0 { return captions(c, mut o, mut f, lows, x, y, w) - y0 }
+    let sp = if s.collapse { 0.0 } else { s.spacing_t }
+    let v = table_cols(c, mut o, mut f, t, w)
+    let room = w - sp * (t.cols + 1).to_f32()
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    for q in v {
+        lo += q.w
+        hi += q.h
+    }
+    // Columns with a definite width get no extra share
+    let set: Vec<bool> = Vec.filled(t.cols, false)
+    let loose: f32 = 0.0
+    for q in t.cells { if q.cs == 1 && !sty(c, q.n).w.auto { set[q.col] = true } }
+    for i in 0..t.cols { if !set[i] { loose += std.num.max(v[i].h, 0.01) } }
+    let xs: Vec<f32> = []
+    let ws: Vec<f32> = []
+    let cx = x + sp
+    for i in 0..t.cols {
+        let z: f32 = if hi <= room {
+            let more = room - hi
+            v[i].h + (if loose > 0.0 { if set[i] { 0.0 } else { more * std.num.max(v[i].h, 0.01) / loose } } else if hi > 0.0 { more * v[i].h / hi } else { more / t.cols.to_f32() })
+        } else if room <= lo || hi <= lo { v[i].w } else { v[i].w + (v[i].h - v[i].w) * (room - lo) / (hi - lo) }
+        xs.push(cx)
+        ws.push(z)
+        cx += z + sp
+    }
+    let nr = t.rows.len()
+    let rh: Vec<f32> = Vec.filled(nr, 0.0)
+    for r in 0..nr {
+        let q = sty(c, t.rows[r])
+        if !q.h.auto && q.h.pct == 0.0 { rh[r] = q.h.px }
+    }
+    for pass in 0..2 {
+        for q in t.cells {
+            if (q.rs == 1) != (pass == 0) { continue }
+            let hh = measure(c, mut o, mut f, q.n, across(xs, ws, q.col, q.cs), -1.0, across(xs, ws, q.col, q.cs))
+            if q.rs == 1 { rh[q.row] = std.num.max(rh[q.row], hh) } else {
+                let sum = sp * (q.rs - 1).to_f32()
+                for r in q.row..q.row + q.rs { sum += rh[r] }
+                if hh > sum { rh[q.row + q.rs - 1] += hh - sum }
+            }
+        }
+    }
+    let ys: Vec<f32> = []
+    let cy = y + sp
+    for r in 0..nr {
+        ys.push(cy)
+        cy += rh[r] + sp
+    }
+    // Group and row backgrounds go below the cells
+    let last = crimson.dom.NONE
+    for r in 0..nr {
+        if t.groups[r] != last && t.groups[r] != crimson.dom.NONE {
+            let e = r
+            while e + 1 < nr && t.groups[e + 1] == t.groups[r] { e += 1 }
+            paint_box(c, mut o, t.groups[r], x, ys[r], w, ys[e] + rh[e] - ys[r], true, true)
+        }
+        last = t.groups[r]
+        if !c.doc.nodes[t.rows[r].to_u64()].id.is_empty() { o.tops.insert(t.rows[r], ys[r]) }
+        paint_box(c, mut o, t.rows[r], x + sp, ys[r], w - 2.0 * sp, rh[r], true, true)
+    }
+    for q in t.cells {
+        let qs = sty(c, q.n)
+        // With collapsed borders neighboring lines overlap
+        let ox = if s.collapse && q.col > 0 { qs.border(3) } else { 0.0 }
+        let oy = if s.collapse && q.row > 0 { qs.border(0) } else { 0.0 }
+        let e = q.row + q.rs - 1
+        let keep = std.mem.replace(mut o.floats, [])
+        let _ = layout_box(c, mut o, mut f, q.n, xs[q.col] - ox, ys[q.row] - oy, across(xs, ws, q.col, q.cs), -1.0, across(xs, ws, q.col, q.cs) + ox, ys[e] + rh[e] - ys[q.row] + oy)
+        o.floats = move keep
+    }
+    captions(c, mut o, mut f, lows, x, cy, w) - y0
+}
+
+// ---------------------------------------------------------------- markers, controls, entry point
+
+priv fn roman(n: u32) -> str {
+    let v: Vec<u32> = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+    let t: Vec<str> = ["m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"]
+    let out = ""
+    let left = n
+    for i in 0..13 {
+        while left >= v[i] {
+            out.push(t[i])
+            left -= v[i]
+        }
+    }
+    out
+}
+
+priv fn bullet(c: Input, mut o: Out, mut f: crimson.font.Fonts, n: u32, x: f32, y: f32) needs { crimson.font.Native } {
+    let s = sty(c, n)
+    let face = crimson.font.face_of(s)
+    let a = f.up(face, s.size)
+    let d = f.down(face, s.size)
+    let base = y + rise_above(s, line_height(f, s, a, d), a, d)
+    if s.list < 4 {
+        let r = s.size * 0.34
+        o.push(Item { kind: .Bullet, x: x - s.size * 0.5 - r - 4.0, y: base - s.size * 0.32 - r / 2.0, w: r, h: r, node: n, color: s.color, fit: s.list })
+        return
+    }
+    let p = c.doc.nodes[n.to_u64()].parent
+    let k: u32 = crimson.text.parse_u32(c.doc.attr_or(p, "start", "1"), 1)
+    for q in c.doc.nodes[p.to_u64()].kids {
+        if q == n { break }
+        if c.doc.nodes[q.to_u64()].tag == "li" { k += 1 }
+    }
+    if c.doc.attr(n, "value") is .Some(v) { k = crimson.text.parse_u32(v, k) }
+    let label = "$k"
+    if (s.list == 5 || s.list == 6) && k > 0 && k <= 26 {
+        label = ""
+        std.text.push_scalar(mut label, k + (if s.list == 5 { 96 } else { 64 }))
+    } else if s.list >= 7 && k < 4000 {
+        label = transform(roman(k), if s.list == 8 { 1 } else { 0 }, false)
+    }
+    label.push(".")
+    let w = f.width(face, s.size, 0.0, label)
+    o.push(Item { kind: .Text, x: x - w - s.size * 0.4, y: base - a, w, h: a + d, node: n, color: s.color, text: move label, face, size: s.size, base })
+}
+
+/// The play sign in the middle of a stopped video.
+priv fn play_sign(c: Input, mut o: Out, n: u32, x: f32, y: f32, w: f32, h: f32) {
+    if w < 90.0 || h < 70.0 || crimson.film.source(c.doc, n).is_empty() || crimson.film.playing(c, n) { return }
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0)
+    o.push(Item { kind: .Rect, x: cx - 30.0, y: cy - 30.0, w: 60.0, h: 60.0, node: n, color: 0xb3000000, radius: 30.0 })
+    // Triangle: vertical lines that get shorter and shorter
+    for i in 0..22 {
+        let t = i.to_f32()
+        o.push(Item { kind: .Rect, x: cx - 8.0 + t, y: cy - 13.0 + t * 0.59, w: 1.0, h: 26.0 - t * 1.18, node: n, color: 0xffffffff })
+    }
+}
+
+priv fn replaced_paint(c: Input, mut o: Out, mut f: crimson.font.Fonts, n: u32, x: f32, y: f32, w: f32, h: f32) needs { crimson.font.Native } {
+    let s = sty(c, n)
+    if s.hidden || w <= 0.0 || h <= 0.0 { return }
+    let tag = c.doc.nodes[n.to_u64()].tag
+    let face = crimson.font.face_of(s)
+    let asc = f.up(face, s.size)
+    let desc = f.down(face, s.size)
+    if c.pic_of.get_cloned(n.to_u64() * 2) is .Some(p) {
+        o.push(Item { kind: .Image, x, y, w, h, node: n, pic: p, fit: s.contain, radius: s.radius.px + s.radius.pct * std.num.min(w, h), square: s.square })
+        if tag == "video" { play_sign(c, mut o, n, x, y, w, h) }
+        return
+    }
+    if tag == "video" {
+        o.push(Item { kind: .Rect, x, y, w, h, node: n, color: 0xff1d1718 })
+        play_sign(c, mut o, n, x, y, w, h)
+        return
+    }
+    let text = if tag == "img" { (c.doc.attr_or(n, "alt", ""), true) } else if is_control(tag) { control_text(c, n) } else { ("", false) }
+    if is_control(tag) {
+        let kind = crimson.text.lower(c.doc.attr_or(n, "type", ""))
+        if tag == "input" && (kind == "checkbox" || kind == "radio") {
+            o.push(Item { kind: .Check, x, y, w, h, node: n, fit: (if kind == "radio" { 1 } else { 0 }) | (if c.doc.has(n, "checked") { 2 } else { 0 }) })
+            return
+        }
+        // An empty field must be clickable too
+        o.push(Item { kind: .Hit, x, y, w, h, node: n })
+    }
+    let here = c.focus == n && is_control(tag)
+    if text.0.is_empty() && !here { return }
+    if tag == "textarea" {
+        area_paint(mut o, mut f, s, n, x, y, w, h, text.0, text.1, if here { .Some(c.caret) } else { .None }, c.mark)
+        return
+    }
+    let top = y + (h - asc - desc) / 2.0
+    let tw = f.width(face, s.size, 0.0, text.0)
+    o.clips.push(ClipBox { x, y, w, h, parent: o.clip })
+    let keep = o.clip
+    o.clip = o.clips.len().to_u32()
+    let tx = if s.align == .Center && tw < w { x + (w - tw) / 2.0 } else { x }
+    if here {
+        // The placeholder (text.1) isn't a value; in a password every byte becomes a three-byte dot
+        let at = if text.1 { 0 } else if crimson.text.lower(c.doc.attr_or(n, "type", "")) == "password" { c.caret * 3 } else { c.caret }
+        let cx = f.width(face, s.size, 0.0, text.0[..text.0.floor_char_boundary(std.num.min(at, text.0.len()))])
+        if cx > w - 2.0 { tx = x - (cx - w + 2.0) }
+        if !text.1 && c.mark != c.caret {
+            let many: u64 = if crimson.text.lower(c.doc.attr_or(n, "type", "")) == "password" { 3 } else { 1 }
+            let (p0, p1) = crimson.edit.span(text.0, c.caret * many, c.mark * many)
+            let a = f.width(face, s.size, 0.0, text.0[..text.0.floor_char_boundary(p0)])
+            let b = f.width(face, s.size, 0.0, text.0[..text.0.floor_char_boundary(p1)])
+            o.push(Item { kind: .Rect, x: tx + a, y: top, w: b - a, h: asc + desc, node: n, color: 0xffb4d5fe })
+        }
+        o.push(Item { kind: .Caret, x, y, w, h, node: n, px: tx + cx, size: s.size * 1.25 })
+    }
+    o.push(Item { kind: .Text, x: tx, y: top, w: std.num.min(tw, w), h: asc + desc, node: n, color: if text.1 { s.faint } else { s.color }, text: text.0.clone(), face, size: s.size, base: top + asc })
+    o.clip = keep
+}
+
+/// Splits text at line breaks and by width: byte ranges [start, end).
+priv fn wrap(mut f: crimson.font.Fonts, face: u32, size: f32, t: str, w: f32) -> Vec<(u64, u64)> needs { crimson.font.Native } {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let brk: u64 = 0
+    let i: u64 = 0
+    let used = ZERO
+    while i < t.len() {
+        if t.byte(i) == '\n' {
+            out.push((start, i))
+            i += 1
+            start = i
+            brk = i
+            used = 0.0
+            continue
+        }
+        let e = i + 1
+        while e < t.len() && !t.is_char_boundary(e) { e += 1 }
+        let cw = f.width(face, size, 0.0, t[i..e])
+        if used + cw > w && i > start && t.byte(i) != ' ' {
+            let cut = if brk > start { brk } else { i }
+            out.push((start, cut))
+            start = cut
+            brk = cut
+            used = f.width(face, size, 0.0, t[start..i])
+        }
+        used += cw
+        if t.byte(i) == ' ' { brk = e }
+        i = e
+    }
+    out.push((start, t.len()))
+    out
+}
+
+priv fn area_paint(mut o: Out, mut f: crimson.font.Fonts, s: crimson.style.Style, n: u32, x: f32, y: f32, w: f32, h: f32, t: str, faint: bool, caret: Option<u64>, mark: u64) needs { crimson.font.Native } {
+    let face = crimson.font.face_of(s)
+    let asc = f.up(face, s.size)
+    let desc = f.down(face, s.size)
+    let lh = line_height(f, s, asc, desc)
+    let rows = wrap(mut f, face, s.size, t, w)
+    o.clips.push(ClipBox { x, y, w, h, parent: o.clip })
+    let keep = o.clip
+    o.clip = o.clips.len().to_u32()
+    let top = y
+    if caret is .Some(at0) {
+        let at = if faint { 0 } else { t.floor_char_boundary(std.num.min(at0, t.len())) }
+        let r: u64 = 0
+        for i in 0..rows.len() { if rows[i].0 <= at { r = i } }
+        // The caret always stays visible
+        let low = (r + 1).to_f32() * lh
+        if low > h { top = y - (low - h) }
+        let cx = std.num.min(f.width(face, s.size, 0.0, t[rows[r].0..std.num.min(at, rows[r].1)]), w - 1.0)
+        o.push(Item { kind: .Caret, x, y, w, h, node: n, px: x + cx, py: top + r.to_f32() * lh + (lh - s.size * 1.25) / 2.0 - y + 0.001, size: s.size * 1.25 })
+    }
+    let (m0, m1) = if caret is .Some(q) && !faint { crimson.edit.span(t, q, mark) } else { (t.len(), t.len()) }
+    for i in 0..rows.len() {
+        let ry = top + i.to_f32() * lh
+        let (s0, s1) = (std.num.max(m0, rows[i].0), std.num.min(m1, rows[i].1))
+        if s0 < s1 && ry + lh > y && ry < y + h {
+            let a = f.width(face, s.size, 0.0, t[rows[i].0..s0])
+            o.push(Item { kind: .Rect, x: x + a, y: ry, w: f.width(face, s.size, 0.0, t[s0..s1]), h: lh, node: n, color: 0xffb4d5fe })
+        }
+        if ry + lh < y || ry > y + h || rows[i].1 <= rows[i].0 { continue }
+        let line = "${t[rows[i].0..rows[i].1]}"
+        let tw = f.width(face, s.size, 0.0, line)
+        let b = ry + (lh - asc - desc) / 2.0 + asc
+        o.push(Item { kind: .Text, x, y: ry, w: std.num.min(tw, w), h: lh, node: n, color: if faint { s.faint } else { s.color }, text: move line, face, size: s.size, base: b, px: rows[i].0.to_f32() })
+    }
+    o.clip = keep
+}
+
+/// Lays out a document at the given viewport width.
+pub fn run(c: Input, mut f: crimson.font.Fonts) -> Out needs { crimson.font.Native } {
+    let o = Out {}
+    o.pref = Vec.filled(c.doc.nodes.len(), Size { w: -1.0, h: -1.0 })
+    let sz = layout_box(c, mut o, mut f, 0, 0.0, 0.0, c.vw, c.vh, c.vw, -1.0)
+    place_pending(c, mut o, mut f, 0, 0.0, 0.0, c.vw, std.num.max(sz.h, c.vh), true, false)
+    o.sort_from(0)
+    o.height = sz.h
+    // Overflowing content can be scrolled even if html/body has a fixed height
+    for i in 0..o.items.len() {
+        if o.items[i].fixed || o.items[i].kind == .Hit { continue }
+        let b = o.items[i].y + o.items[i].h
+        if b > o.height && b < 400000.0 && o.clip_bottom(o.items[i].clip) > o.height { o.height = std.num.min(b, o.clip_bottom(o.items[i].clip)) }
+    }
+    for i in 0..o.items.len() {
+        let it = o.items[i].x + o.items[i].w
+        if o.items[i].clip == 0 && it > o.width { o.width = it }
+    }
+    o
+}
+
+priv fn Out.clip_bottom(o: Out, clip: u32) -> f32 {
+    let best = HUGE
+    let k = clip
+    while k != 0 {
+        let q = o.clips[k.to_u64() - 1]
+        best = std.num.min(best, q.y + q.h)
+        k = q.parent
+    }
+    best
+}
+
+priv fn build(html: str, css: str, w: f32, mut f: crimson.font.Fonts) -> (Input, Out) needs { crimson.font.Native } {
+    let d = crimson.html.parse(html)
+    let sh = crimson.css.Sheet {}
+    let imp: Vec<str> = []
+    sh.add_css(css, crimson.css.Env { width: w.to_f64(), height: 600.0 }, mut imp)
+    let t = crimson.style.style_all(mut d, crimson.style.ua_sheet(), sh, crimson.css.State {}, w, 600.0)
+    let c = Input { doc: move d, styles: move t, vw: w, vh: 600.0 }
+    let o = run(c, mut f)
+    (c, o)
+}
+
+priv fn texts(o: Out) -> Vec<str> {
+    let v: Vec<str> = []
+    for i in 0..o.items.len() { if o.items[i].kind == .Text { v.push(o.items[i].text.clone()) } }
+    v
+}
+
+test "line breaking, collapsing white space and margins" {
+    provide { crimson.font.Ft, std.Unsafe } {
+        let f = crimson.font.Fonts.open()
+        let (_, o) = build("<p>bir   iki</p><p>üç</p>", "body{margin:0} p{margin:10px 0;line-height:20px}", 500.0, mut f)
+        assert texts(o) == ["bir iki", "üç"]
+        // Margins collapse: 10+20+10+20+10
+        assert o.height == 70.0
+        let (_, q) = build("<p>aaaa bbbb cccc dddd</p>", "body,p{margin:0;line-height:20px}", 90.0, mut f)
+        assert q.height >= 40.0
+        assert texts(q).len() >= 2
+    }
+}
+
+test "a word doesn't break in the middle of a link" {
+    provide { crimson.font.Ft, std.Unsafe } {
+        let f = crimson.font.Fonts.open()
+        let (_, o) = build("<p>foo<b>bar</b>, <a href=x>git</a>.</p>", "body{margin:0}", 500.0, mut f)
+        assert texts(o) == ["foo", "bar", ", ".trim(), "git", "."]
+        let k = o.items.find_index({ i => i.text == "bar" }) ?? 0
+        assert k > 0 && o.items[k].x == o.items[k - 1].x + o.items[k - 1].w
+    }
+}
+
+test "width, centering and float" {
+    provide { crimson.font.Ft, std.Unsafe } {
+        let f = crimson.font.Fonts.open()
+        let (_, o) = build("<div class=c></div><div class=l></div><p>x</p>", "body,p{margin:0} .c{width:100px;margin:0 auto;height:10px;background:red} .l{float:left;width:50px;height:50px;background:blue}", 300.0, mut f)
+        assert o.items[0].x == 100.0 && o.items[0].w == 100.0
+        assert o.items[1].x == 0.0 && o.items[1].y == 10.0
+        assert o.items[2].kind == .Text && o.items[2].x == 50.0
+    }
+}
+
+/// Tests: the first box with the background `color` (x, y, w, h).
+priv fn box_of(o: Out, color: u32) -> (f32, f32, f32, f32) {
+    for i in 0..o.items.len() { if o.items[i].kind == .Rect && o.items[i].color == color { return (o.items[i].x, o.items[i].y, o.items[i].w, o.items[i].h) } }
+    (-1.0, -1.0, -1.0, -1.0)
+}
+
+const RED: u32 = 0xffff0000
+const BLUE: u32 = 0xff0000ff
+const LIME: u32 = 0xff00ff00
+
+test "flex: growth, gap, stretching, centering" {
+    provide { crimson.font.Ft, std.Unsafe } {
+        let f = crimson.font.Fonts.open()
+        let (_, o) = build("<div class=f><i class=a></i><i class=b></i></div>", "body{margin:0} .f{display:flex;gap:10px} .a{background:red;width:50px;height:40px} .b{background:blue;flex:1}", 300.0, mut f)
+        assert box_of(o, RED) == (0.0, 0.0, 50.0, 40.0)
+        assert box_of(o, BLUE) == (60.0, 0.0, 240.0, 40.0)
+        let (_, p) = build("<div class=f><i class=a></i><i class=b></i></div>", "body{margin:0} .f{display:flex;justify-content:space-between;align-items:center;height:100px} .a{background:red;width:50px;height:40px} .b{background:blue;width:50px;height:20px}", 300.0, mut f)
+        assert box_of(p, RED) == (0.0, 30.0, 50.0, 40.0)
+        assert box_of(p, BLUE) == (250.0, 40.0, 50.0, 20.0)
+        let (_, q) = build("<div class=f><i class=a></i><i class=b></i></div>", "body{margin:0} .f{display:flex;flex-direction:column;height:200px} .a{background:red;height:40px} .b{background:blue;margin-top:auto;height:10px}", 300.0, mut f)
+        assert box_of(q, BLUE) == (0.0, 190.0, 300.0, 10.0)
+        let (_, r) = build("<div class=f><i class=a></i><i class=b></i></div>", "body{margin:0} .f{display:flex;flex-wrap:wrap} .a{background:red;width:200px;height:40px} .b{background:blue;width:200px;height:20px}", 300.0, mut f)
+        assert box_of(r, BLUE) == (0.0, 40.0, 200.0, 20.0)
+    }
+}
+
+test "grid: fr, span and areas" {
+    provide { crimson.font.Ft, std.Unsafe } {
+        let f = crimson.font.Fonts.open()
+        let (_, o) = build("<div class=g><i class=a></i><i class=b></i><i class=c></i></div>", "body{margin:0} .g{display:grid;grid-template-columns:100px 1fr;gap:10px} .a{background:red;height:30px} .b{background:blue;} .c{background:lime;grid-column:1/-1;height:5px}", 310.0, mut f)
+        assert box_of(o, RED) == (0.0, 0.0, 100.0, 30.0)
+        assert box_of(o, BLUE) == (110.0, 0.0, 200.0, 30.0)
+        assert box_of(o, LIME) == (0.0, 40.0, 310.0, 5.0)
+        let (_, p) = build("<div class=g><i class=a></i><i class=b></i></div>", "body{margin:0} .g{display:grid;grid-template:'x y' / 1fr 2fr} .a{background:red;height:30px;grid-area:y} .b{background:blue;grid-area:x}", 300.0, mut f)
+        assert box_of(p, RED) == (100.0, 0.0, 200.0, 30.0)
+        let (_, y) = build("<div class=g><i class=a></i><i class=b></i></div>", "body{margin:0} .g{display:grid;grid-template-columns:minmax(0,900px) 50px} .a{background:red;height:5px} .b{background:blue}", 300.0, mut f)
+        assert box_of(y, RED) == (0.0, 0.0, 250.0, 5.0) && box_of(y, BLUE) == (250.0, 0.0, 50.0, 5.0)
+        let (_, z) = build("<div class=g><i class=a></i><i class=b><u class=c></u></i></div>", "body{margin:0} .g{display:grid;grid-template-columns:100px minmax(0,1fr)} .a{background:red} .b{background:blue} .c{display:block;width:900px;height:5px}", 300.0, mut f)
+        assert box_of(z, BLUE) == (100.0, 0.0, 200.0, 5.0)
+        let (_, q) = build("<div class=g><i class=a></i><i class=b></i><i class=c></i></div>", "body{margin:0} .g{display:grid;grid-template-columns:repeat(auto-fill,minmax(100px,1fr))} .a{background:red;height:30px}.b{background:blue}.c{background:lime;height:9px}", 250.0, mut f)
+        assert box_of(q, LIME) == (0.0, 30.0, 125.0, 9.0)
+    }
+}
+
+test "table: columns, colspan, rowspan" {
+    provide { crimson.font.Ft, std.Unsafe } {
+        let f = crimson.font.Fonts.open()
+        let (_, o) = build("<table><tr><td class=a rowspan=2><td class=b><tr><td class=c></table>", "body{margin:0} table{border-spacing:0;width:300px} td{padding:0} .a{background:red;width:100px} .b{background:blue;height:20px} .c{background:lime;height:30px}", 500.0, mut f)
+        assert box_of(o, RED) == (0.0, 0.0, 100.0, 50.0)
+        assert box_of(o, BLUE) == (100.0, 0.0, 200.0, 20.0)
+        assert box_of(o, LIME) == (100.0, 20.0, 200.0, 30.0)
+    }
+}
+
+test "absolute position, right/bottom, centering and z order" {
+    provide { crimson.font.Ft, std.Unsafe } {
+        let f = crimson.font.Fonts.open()
+        let (_, o) = build("<div class=r><i class=a></i><i class=b></i></div><i class=c></i>", "body{margin:0} .r{position:relative;margin:20px;height:100px;width:200px} .a{position:absolute;right:0;bottom:10px;width:30px;height:20px;background:red} .b{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:40px;height:40px;background:blue;z-index:-1} .c{position:fixed;inset:0 0 auto 0;height:7px;background:lime}", 300.0, mut f)
+        assert box_of(o, RED) == (190.0, 90.0, 30.0, 20.0)
+        assert box_of(o, BLUE) == (100.0, 50.0, 40.0, 40.0)
+        assert box_of(o, LIME) == (0.0, 0.0, 300.0, 7.0)
+        assert o.items[0].color == BLUE
+    }
+}
+
+test "inline containing block and lines of a text area" {
+    provide { crimson.font.Ft, std.Unsafe } {
+        let f = crimson.font.Fonts.open()
+        let (_, o) = build("<p>aaa <a class=s>bbb</a> ccc</p>", "body,p{margin:0} .s{position:relative} .s::before{content:'';position:absolute;inset:-1px 0;background:red}", 500.0, mut f)
+        let b = box_of(o, RED)
+        assert b.0 > 10.0 && b.2 > 10.0 && b.2 < 60.0 && b.3 < 30.0
+        assert wrap(mut f, 0, 16.0, "bir\niki", 500.0) == [(0, 3), (4, 7)]
+        assert wrap(mut f, 0, 16.0, "bir iki", f.width(0, 16.0, 0.0, "bir ik")) == [(0, 4), (4, 7)]
+        assert wrap(mut f, 0, 16.0, "", 50.0).len() == 1
+    }
+}
+
+test "long text is cut with an ellipsis at the line limit" {
+    provide { crimson.font.Ft, std.Unsafe } {
+        let f = crimson.font.Fonts.open()
+        let css = ".a{width:120px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2}.b{width:80px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}"
+        let (_, o) = build("<div class=a>bir iki üç dört beş altı yedi sekiz dokuz on on bir on iki on üç</div><div class=b>çok uzun tek satırlık yazı</div>", css, 400.0, mut f)
+        let t = texts(o)
+        assert t.len() == 3
+        assert t[1].ends_with("…") && t[2].ends_with("…") && !t[0].contains("…")
+    }
+}
+
+test "filter functions: invert, gray, order and opacity" {
+    let (m, k) = filter_of("invert(100%) brightness(50%) opacity(.5) drop-shadow(0 0 2px rgba(0,0,0,.5))")
+    assert std.f32.abs(m[0] + 0.5) < 0.001 && std.f32.abs(m[3] - 0.5) < 0.001 && k == 0.5
+    let (g, _) = filter_of("grayscale(1)")
+    assert std.f32.abs(g[0] - g[4]) < 0.001 && std.f32.abs(g[0] + g[1] + g[2] - 1.0) < 0.001
+    let (h, _) = filter_of("hue-rotate(360deg)")
+    assert std.f32.abs(h[0] - 1.0) < 0.001 && std.f32.abs(h[6]) < 0.001
+}
+
+test "adjacent grid areas" {
+    let v = area_names("\"a a\"\"b c\"40px 'd  d'")
+    assert v.len() == 3 && v[1][1] == "c" && v[2].len() == 2
+}
+
+test "a fixed box is ordered in the header's layer" {
+    provide { crimson.font.Ft, std.Unsafe } {
+        let f = crimson.font.Fonts.open()
+        let (_, o) = build("<div class=h><div class=w><div class=n>menu</div><b class=k>kapat</b></div></div><div class=p>perde</div>", "body{margin:0} .h{position:relative;z-index:100;background:#fff} .w{position:relative} .n{position:fixed;left:0;top:0;z-index:5} .k{display:block;position:relative;z-index:6} .p{position:fixed;left:0;top:0;z-index:99}", 300.0, mut f)
+        assert texts(o) == ["perde", "menu", "kapat"]
+    }
+}

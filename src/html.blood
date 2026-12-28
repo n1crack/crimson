@@ -1,0 +1,722 @@
+/// HTML parser: a fault-tolerant tokenizer and tree builder.
+/// Applies the part of HTML5's implied end tag rules that everyday pages need.
+namespace crimson.html
+
+priv fn entity(name: str) -> u32 {
+    match name {
+        "AElig" => 198,
+        "Aacute" => 193,
+        "Acirc" => 194,
+        "Agrave" => 192,
+        "Alpha" => 913,
+        "Aring" => 197,
+        "Atilde" => 195,
+        "Auml" => 196,
+        "Beta" => 914,
+        "Ccaron" => 268,
+        "Ccedil" => 199,
+        "Chi" => 935,
+        "Dagger" => 8225,
+        "Delta" => 916,
+        "ETH" => 208,
+        "Eacute" => 201,
+        "Ecirc" => 202,
+        "Egrave" => 200,
+        "Epsilon" => 917,
+        "Eta" => 919,
+        "Euml" => 203,
+        "Gamma" => 915,
+        "Gbreve" => 286,
+        "Hat" => 94,
+        "Iacute" => 205,
+        "Icirc" => 206,
+        "Idot" => 304,
+        "Igrave" => 204,
+        "Iota" => 921,
+        "Iuml" => 207,
+        "Kappa" => 922,
+        "Lambda" => 923,
+        "Lstrok" => 321,
+        "Mu" => 924,
+        "NewLine" => 10,
+        "Ntilde" => 209,
+        "Nu" => 925,
+        "OElig" => 338,
+        "Oacute" => 211,
+        "Ocirc" => 212,
+        "Ograve" => 210,
+        "Omega" => 937,
+        "Omicron" => 927,
+        "Oslash" => 216,
+        "Otilde" => 213,
+        "Ouml" => 214,
+        "Phi" => 934,
+        "Pi" => 928,
+        "Prime" => 8243,
+        "Psi" => 936,
+        "Rho" => 929,
+        "Scaron" => 352,
+        "Scedil" => 350,
+        "Sigma" => 931,
+        "THORN" => 222,
+        "Tab" => 9,
+        "Tau" => 932,
+        "Theta" => 920,
+        "Uacute" => 218,
+        "Ucirc" => 219,
+        "Ugrave" => 217,
+        "Upsilon" => 933,
+        "Uuml" => 220,
+        "Xi" => 926,
+        "Yacute" => 221,
+        "Yuml" => 376,
+        "Zcaron" => 381,
+        "ZeroWidthSpace" => 8203,
+        "Zeta" => 918,
+        "aacute" => 225,
+        "acirc" => 226,
+        "acute" => 180,
+        "aelig" => 230,
+        "agrave" => 224,
+        "alefsym" => 8501,
+        "alpha" => 945,
+        "amp" => 38,
+        "and" => 8743,
+        "ang" => 8736,
+        "aogon" => 261,
+        "apos" => 39,
+        "aring" => 229,
+        "ast" => 42,
+        "asymp" => 8776,
+        "atilde" => 227,
+        "auml" => 228,
+        "bdquo" => 8222,
+        "beta" => 946,
+        "bigstar" => 9733,
+        "blacktriangleright" => 9656,
+        "brvbar" => 166,
+        "bsol" => 92,
+        "bull" => 8226,
+        "cacute" => 263,
+        "cap" => 8745,
+        "caron" => 711,
+        "ccaron" => 269,
+        "ccedil" => 231,
+        "cedil" => 184,
+        "cent" => 162,
+        "check" => 10003,
+        "chi" => 967,
+        "circ" => 710,
+        "clubs" => 9827,
+        "colon" => 58,
+        "comma" => 44,
+        "commat" => 64,
+        "cong" => 8773,
+        "copy" => 169,
+        "crarr" => 8629,
+        "cross" => 10007,
+        "cup" => 8746,
+        "curren" => 164,
+        "dArr" => 8659,
+        "dagger" => 8224,
+        "darr" => 8595,
+        "dash" => 8208,
+        "deg" => 176,
+        "delta" => 948,
+        "diams" => 9830,
+        "divide" => 247,
+        "dollar" => 36,
+        "eacute" => 233,
+        "ecaron" => 283,
+        "ecirc" => 234,
+        "egrave" => 232,
+        "empty" => 8709,
+        "emsp" => 8195,
+        "ensp" => 8194,
+        "eogon" => 281,
+        "epsilon" => 949,
+        "equals" => 61,
+        "equiv" => 8801,
+        "eta" => 951,
+        "eth" => 240,
+        "euml" => 235,
+        "euro" => 8364,
+        "excl" => 33,
+        "exist" => 8707,
+        "fnof" => 402,
+        "forall" => 8704,
+        "frac12" => 189,
+        "frac14" => 188,
+        "frac34" => 190,
+        "frasl" => 8260,
+        "gamma" => 947,
+        "gbreve" => 287,
+        "ge" => 8805,
+        "grave" => 96,
+        "gt" => 62,
+        "hArr" => 8660,
+        "half" => 189,
+        "harr" => 8596,
+        "hearts" => 9829,
+        "hellip" => 8230,
+        "hyphen" => 8208,
+        "iacute" => 237,
+        "icirc" => 238,
+        "iexcl" => 161,
+        "igrave" => 236,
+        "image" => 8465,
+        "imath" => 305,
+        "infin" => 8734,
+        "inodot" => 305,
+        "int" => 8747,
+        "iota" => 953,
+        "iquest" => 191,
+        "isin" => 8712,
+        "iuml" => 239,
+        "kappa" => 954,
+        "lArr" => 8656,
+        "lambda" => 955,
+        "lang" => 10216,
+        "laquo" => 171,
+        "larr" => 8592,
+        "lbrace" => 123,
+        "lbrack" => 91,
+        "lceil" => 8968,
+        "lcub" => 123,
+        "ldquo" => 8220,
+        "le" => 8804,
+        "lfloor" => 8970,
+        "lowast" => 8727,
+        "lowbar" => 95,
+        "loz" => 9674,
+        "lpar" => 40,
+        "lrm" => 8206,
+        "lsaquo" => 8249,
+        "lsqb" => 91,
+        "lsquo" => 8216,
+        "lstrok" => 322,
+        "lt" => 60,
+        "macr" => 175,
+        "mdash" => 8212,
+        "micro" => 181,
+        "middot" => 183,
+        "minus" => 8722,
+        "mu" => 956,
+        "nabla" => 8711,
+        "nacute" => 324,
+        "nbsp" => 160,
+        "ndash" => 8211,
+        "ne" => 8800,
+        "nearr" => 8599,
+        "ni" => 8715,
+        "not" => 172,
+        "notin" => 8713,
+        "nsub" => 8836,
+        "ntilde" => 241,
+        "nu" => 957,
+        "num" => 35,
+        "nwarr" => 8598,
+        "oacute" => 243,
+        "ocirc" => 244,
+        "oelig" => 339,
+        "ograve" => 242,
+        "oline" => 8254,
+        "omega" => 969,
+        "omicron" => 959,
+        "oplus" => 8853,
+        "or" => 8744,
+        "ordf" => 170,
+        "ordm" => 186,
+        "oslash" => 248,
+        "otilde" => 245,
+        "otimes" => 8855,
+        "ouml" => 246,
+        "para" => 182,
+        "part" => 8706,
+        "percnt" => 37,
+        "period" => 46,
+        "permil" => 8240,
+        "perp" => 8869,
+        "phi" => 966,
+        "phone" => 9742,
+        "pi" => 960,
+        "piv" => 982,
+        "plus" => 43,
+        "plusmn" => 177,
+        "pound" => 163,
+        "prime" => 8242,
+        "prod" => 8719,
+        "prop" => 8733,
+        "psi" => 968,
+        "quest" => 63,
+        "quot" => 34,
+        "rArr" => 8658,
+        "radic" => 8730,
+        "rang" => 10217,
+        "raquo" => 187,
+        "rarr" => 8594,
+        "rarrw" => 8605,
+        "rbrace" => 125,
+        "rbrack" => 93,
+        "rcaron" => 345,
+        "rceil" => 8969,
+        "rcub" => 125,
+        "rdquo" => 8221,
+        "real" => 8476,
+        "reg" => 174,
+        "rfloor" => 8971,
+        "rho" => 961,
+        "rlm" => 8207,
+        "rpar" => 41,
+        "rsaquo" => 8250,
+        "rsqb" => 93,
+        "rsquo" => 8217,
+        "sacute" => 347,
+        "sbquo" => 8218,
+        "scaron" => 353,
+        "scedil" => 351,
+        "sdot" => 8901,
+        "searr" => 8600,
+        "sect" => 167,
+        "semi" => 59,
+        "shy" => 173,
+        "sigma" => 963,
+        "sigmaf" => 962,
+        "sim" => 8764,
+        "sol" => 47,
+        "spades" => 9824,
+        "star" => 9734,
+        "starf" => 9733,
+        "sub" => 8834,
+        "sube" => 8838,
+        "sum" => 8721,
+        "sup" => 8835,
+        "sup1" => 185,
+        "sup2" => 178,
+        "sup3" => 179,
+        "supe" => 8839,
+        "swarr" => 8601,
+        "szlig" => 223,
+        "tau" => 964,
+        "there4" => 8756,
+        "theta" => 952,
+        "thetasym" => 977,
+        "thinsp" => 8201,
+        "thorn" => 254,
+        "tilde" => 732,
+        "times" => 215,
+        "trade" => 8482,
+        "triangleright" => 9657,
+        "uArr" => 8657,
+        "uacute" => 250,
+        "uarr" => 8593,
+        "ucirc" => 251,
+        "ugrave" => 249,
+        "uml" => 168,
+        "upsih" => 978,
+        "upsilon" => 965,
+        "uuml" => 252,
+        "verbar" => 124,
+        "vert" => 124,
+        "weierp" => 8472,
+        "xi" => 958,
+        "yacute" => 253,
+        "yen" => 165,
+        "yuml" => 255,
+        "zacute" => 378,
+        "zcaron" => 382,
+        "zdot" => 380,
+        "zeta" => 950,
+        "zwj" => 8205,
+        "zwnj" => 8204,
+        _ => 0,
+    }
+}
+
+/// Decodes `&amp;`, `&#39;`, `&#x27;`.
+pub fn unescape(s: str) -> str from {} {
+    let n = s.len()
+    let first = s.find("&") catch { _ => return "$s" }
+    let out = std.text.with_capacity(n)
+    out.push(s[..first])
+    let i = first
+    while i < n {
+        if s.byte(i) != '&' {
+            let a = i
+            while i < n && s.byte(i) != '&' { i += 1 }
+            out.push(s[a..i])
+            continue
+        }
+        let j = i + 1
+        if j < n && s.byte(j) == '#' {
+            j += 1
+            let hex = j < n && (s.byte(j) == 'x' || s.byte(j) == 'X')
+            if hex { j += 1 }
+            let v: u32 = 0
+            let a = j
+            while j < n {
+                let c = crimson.text.lower_byte(s.byte(j))
+                let dig: u32 = if crimson.text.is_digit(c) { (c - '0').to_u32() } else if hex && c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else { 99 }
+                if dig == 99 { break }
+                if v < 0x200000 { v = v * (if hex { 16 } else { 10 }) + dig }
+                j += 1
+            }
+            if j > a {
+                if j < n && s.byte(j) == ';' { j += 1 }
+                if v >= 128 && v < 160 { v = crimson.text.w1252(v.to_u8()) }
+                if v == 0 || v > 0x10ffff || (v >= 0xd800 && v < 0xe000) { v = 0xfffd }
+                std.text.push_scalar(mut out, v)
+                i = j
+                continue
+            }
+        } else {
+            let a = j
+            while j < n && j - a < 32 && (crimson.text.is_alpha(s.byte(j)) || crimson.text.is_digit(s.byte(j))) { j += 1 }
+            let v = entity(s[a..j])
+            let semi = j < n && s.byte(j) == ';'
+            // Without a semicolon only the old (Latin-1) names are valid
+            if v != 0 && (semi || v < 256) && !(!semi && j < n && s.byte(j) == '=') {
+                std.text.push_scalar(mut out, v)
+                i = if semi { j + 1 } else { j }
+                continue
+            }
+        }
+        out.push("&")
+        i += 1
+    }
+    out
+}
+
+pub fn is_void(t: str) -> bool {
+    match t {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr" => true,
+        _ => false,
+    }
+}
+
+priv fn closes_p(t: str) -> bool {
+    match t {
+        "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hr" | "main" | "menu" | "nav" | "ol" | "p" | "pre" | "section" | "table" | "ul" | "li" | "dt" | "dd" => true,
+        _ => false,
+    }
+}
+
+priv fn is_formatting(t: str) -> bool {
+    match t {
+        "a" | "b" | "i" | "u" | "em" | "strong" | "font" | "small" | "big" | "code" | "s" | "strike" | "tt" | "span" => true,
+        _ => false,
+    }
+}
+
+priv struct Parser {
+    doc: crimson.dom.Doc = crimson.dom.Doc {}
+    stack: Vec<u32> = []
+    html: u32 = 0
+    head: u32 = 0
+    body: u32 = 0
+    /// 0: head, 1: body
+    mode: u8 = 0
+}
+
+priv fn Parser.top_tag(p: Parser) -> view str { p.doc.nodes[p.stack[p.stack.len() - 1].to_u64()].tag }
+priv fn Parser.top(p: Parser) -> u32 { p.stack[p.stack.len() - 1] }
+
+/// If `tag` is open, closes everything up to and including it; gives up on reaching one of the `barrier` elements.
+priv fn Parser.close_to(mut p: Parser, tag: str, b1: str, b2: str, b3: str) -> bool {
+    let i = p.stack.len()
+    while i > 2 {
+        i -= 1
+        let t = p.doc.nodes[p.stack[i].to_u64()].tag.clone()
+        if t == tag {
+            while p.stack.len() > i { let _ = p.stack.pop() catch { _ => 0 } }
+            return true
+        }
+        if t == b1 || t == b2 || t == b3 { return false }
+    }
+    false
+}
+
+priv fn Parser.to_body(mut p: Parser) {
+    if p.mode == 0 {
+        p.mode = 1
+        p.stack.clear()
+        p.stack.push(p.html)
+        p.stack.push(p.body)
+    }
+}
+
+priv fn Parser.text(mut p: Parser, move s: str) {
+    if s.is_empty() { return }
+    if p.mode == 0 {
+        if s.trim().is_empty() { return }
+        p.to_body()
+    }
+    let top = p.top()
+    let t = p.doc.nodes[top.to_u64()].tag.clone()
+    if t == "table" || t == "tbody" || t == "tr" || t == "thead" || t == "tfoot" || t == "colgroup" {
+        if s.trim().is_empty() { return }
+    }
+    let _ = p.doc.add(top, crimson.dom.Node { text: move s })
+}
+
+priv fn Parser.open(mut p: Parser, tag: str, move attrs: Vec<crimson.dom.Attr>, self_close: bool) -> u32 {
+    if tag == "html" || tag == "body" || tag == "head" {
+        let target = if tag == "html" { p.html } else if tag == "body" { p.body } else { p.head }
+        if tag == "body" { p.to_body() }
+        for i in 0..attrs.len() {
+            if !p.doc.has(target, attrs[i].name) { p.doc.set_attr(target, attrs[i].name, attrs[i].value) }
+        }
+        p.index(target)
+        return target
+    }
+    if p.mode == 0 {
+        let headish = match tag { "title" | "meta" | "link" | "style" | "script" | "base" | "noscript" | "template" => true, _ => false }
+        if !headish { p.to_body() }
+    }
+    if p.mode == 1 {
+        if closes_p(tag) { let _ = p.close_to("p", "table", "button", "td") }
+        match tag {
+            "li" => { let _ = p.close_to("li", "ul", "ol", "table") }
+            "dt" | "dd" => {
+                if !p.close_to("dt", "dl", "dd", "table") { let _ = p.close_to("dd", "dl", "dt", "table") }
+            }
+            "option" => { let _ = p.close_to("option", "select", "optgroup", "table") }
+            "optgroup" => {
+                let _ = p.close_to("option", "select", "optgroup", "table")
+                let _ = p.close_to("optgroup", "select", "table", "table")
+            }
+            "a" => { let _ = p.close_to("a", "td", "table", "div") }
+            "button" => { let _ = p.close_to("button", "form", "table", "div") }
+            "tr" => {
+                let _ = p.close_to("tr", "table", "table", "table")
+            }
+            "td" | "th" => {
+                if !p.close_to("td", "tr", "th", "table") { let _ = p.close_to("th", "tr", "td", "table") }
+            }
+            "tbody" | "thead" | "tfoot" => {
+                let _ = p.close_to("tr", "table", "table", "table")
+                if !p.close_to("tbody", "table", "thead", "tfoot") {
+                    if !p.close_to("thead", "table", "tfoot", "table") { let _ = p.close_to("tfoot", "table", "table", "table") }
+                }
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let t = p.top_tag().clone()
+                if t.len() == 2 && t.byte(0) == 'h' && crimson.text.is_digit(t.byte(1)) { let _ = p.stack.pop() catch { _ => 0 } }
+            }
+            _ => {}
+        }
+    }
+    let name = if tag == "image" { "img" } else { tag.clone() }
+    let node = crimson.dom.Node { tag: name.clone(), attrs: move attrs }
+    let id = p.doc.add(p.top(), move node)
+    p.index(id)
+    if !is_void(name) && !self_close && p.stack.len() < 400 { p.stack.push(id) }
+    id
+}
+
+priv fn Parser.index(mut p: Parser, n: u32) {
+    let k = n.to_u64()
+    p.doc.nodes[k].id = p.doc.attr_or(n, "id", "")
+    p.doc.nodes[k].classes = crimson.text.words(p.doc.attr_or(n, "class", ""))
+}
+
+priv fn Parser.close(mut p: Parser, tag: str) {
+    if tag == "head" || tag == "body" || tag == "html" { return }
+    if p.mode == 0 {
+        if p.stack.len() > 2 && p.top_tag() == tag { let _ = p.stack.pop() catch { _ => 0 } }
+        return
+    }
+    if is_void(tag) {
+        if tag == "br" { let _ = p.open("br", [], false) }
+        return
+    }
+    if tag == "p" && !p.close_to("p", "table", "button", "td") {
+        let _ = p.open("p", [], false)
+        let _ = p.stack.pop() catch { _ => 0 }
+        return
+    }
+    if is_formatting(tag) {
+        // Don't let wrong nesting such as <b><p>..</b> close blocks
+        let i = p.stack.len()
+        while i > 2 {
+            i -= 1
+            let t = p.doc.nodes[p.stack[i].to_u64()].tag.clone()
+            if t == tag {
+                while p.stack.len() > i { let _ = p.stack.pop() catch { _ => 0 } }
+                return
+            }
+            if !is_formatting(t) { return }
+        }
+        return
+    }
+    match tag {
+        "table" => { let _ = p.close_to("table", "", "", "") }
+        "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" => { let _ = p.close_to(tag, "table", "table", "table") }
+        "p" => {}
+        _ => { let _ = p.close_to(tag, "td", "th", "table") }
+    }
+}
+
+priv fn name_end(c: u8) -> bool { crimson.text.is_space(c) || c == '>' || c == '/' }
+
+/// Parses a document. Returns a valid tree for any input.
+pub fn parse(s: str) -> crimson.dom.Doc {
+    let p = Parser {}
+    p.html = p.doc.add(crimson.dom.NONE, crimson.dom.Node { tag: "html" })
+    p.head = p.doc.add(p.html, crimson.dom.Node { tag: "head" })
+    p.body = p.doc.add(p.html, crimson.dom.Node { tag: "body" })
+    p.stack.push(p.html)
+    p.stack.push(p.head)
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) != '<' {
+            let a = i
+            while i < n && s.byte(i) != '<' { i += 1 }
+            p.text(unescape(s[a..i]))
+            continue
+        }
+        if i + 1 >= n {
+            p.text("<")
+            break
+        }
+        let c = s.byte(i + 1)
+        if c == '!' {
+            if std.text.matches_at(s, i, "<!--") {
+                i = (std.text.find_from(s, "-->", i + 4) catch { _ => n }) + 3
+            } else if std.text.matches_at(s, i, "<![CDATA[") {
+                let e = std.text.find_from(s, "]]>", i) catch { _ => n }
+                p.text(s[i + 9..std.num.max(e, i + 9)].clone())
+                i = e + 3
+            } else {
+                i = (std.text.find_from(s, ">", i) catch { _ => n }) + 1
+            }
+            continue
+        }
+        if c == '?' {
+            i = (std.text.find_from(s, ">", i) catch { _ => n }) + 1
+            continue
+        }
+        if c == '/' {
+            let a = i + 2
+            let j = a
+            while j < n && !name_end(s.byte(j)) { j += 1 }
+            let tag = crimson.text.lower(s[a..j])
+            i = (std.text.find_from(s, ">", j) catch { _ => n }) + 1
+            p.close(tag)
+            continue
+        }
+        if !crimson.text.is_alpha(c) {
+            p.text("<")
+            i += 1
+            continue
+        }
+        let a = i + 1
+        let j = a
+        while j < n && !name_end(s.byte(j)) { j += 1 }
+        let tag = crimson.text.lower(s[a..j])
+        let attrs: Vec<crimson.dom.Attr> = []
+        let self_close = false
+        loop {
+            while j < n && (crimson.text.is_space(s.byte(j)) || s.byte(j) == '/') {
+                self_close = s.byte(j) == '/'
+                j += 1
+            }
+            if j >= n { break }
+            if s.byte(j) == '>' {
+                j += 1
+                break
+            }
+            let na = j
+            j += 1
+            while j < n && s.byte(j) != '=' && !name_end(s.byte(j)) { j += 1 }
+            let name = crimson.text.lower(s[na..j])
+            while j < n && crimson.text.is_space(s.byte(j)) { j += 1 }
+            let value = ""
+            if j < n && s.byte(j) == '=' {
+                j += 1
+                while j < n && crimson.text.is_space(s.byte(j)) { j += 1 }
+                if j < n && (s.byte(j) == '"' || s.byte(j) == '\'') {
+                    let q = s.byte(j)
+                    j += 1
+                    let va = j
+                    while j < n && s.byte(j) != q { j += 1 }
+                    value = unescape(s[va..j])
+                    if j < n { j += 1 }
+                } else {
+                    let va = j
+                    while j < n && s.byte(j) != '>' && !crimson.text.is_space(s.byte(j)) { j += 1 }
+                    value = unescape(s[va..j])
+                }
+            }
+            self_close = false
+            attrs.push(crimson.dom.Attr { name, value })
+        }
+        i = j
+        // "/>" is ignored except on foreign elements such as <svg/>
+        let foreign = match tag { "path" | "svg" | "use" | "circle" | "rect" | "line" | "g" | "polygon" | "ellipse" | "polyline" | "stop" => true, _ => false }
+        let id = p.open(tag, move attrs, self_close && foreign)
+        let raw = match tag { "script" | "style" | "textarea" | "title" | "xmp" | "iframe" | "noembed" | "noframes" => true, _ => false }
+        if raw {
+            let e = i
+            let close_len = tag.len() + 2
+            while e < n {
+                if s.byte(e) == '<' && e + close_len <= n && s.byte(e + 1) == '/' && crimson.text.at_ci(s, e + 2, tag) { break }
+                e += 1
+            }
+            let body = s[i..e]
+            if tag == "title" || tag == "textarea" {
+                let t = unescape(body)
+                if tag == "title" && p.doc.title.is_empty() { p.doc.title = std.text.join(crimson.text.words(t), " ") }
+                let _ = p.doc.add(id, crimson.dom.Node { text: move t })
+            } else if tag == "style" || (tag == "script" && !body.trim().is_empty()) {
+                let _ = p.doc.add(id, crimson.dom.Node { text: body.clone() })
+            }
+            if p.top() == id { let _ = p.stack.pop() catch { _ => 0 } }
+            i = if e < n { (std.text.find_from(s, ">", e) catch { _ => n }) + 1 } else { n }
+        }
+    }
+    let lang = crimson.text.lower(p.doc.attr_or(p.html, "lang", ""))
+    p.doc.turkish = lang.starts_with("tr")
+    p.doc
+}
+
+/// Short form of the tree for tests and debugging.
+pub fn dump(d: crimson.dom.Doc, n: u32) -> str {
+    let node = d.nodes[n.to_u64()]
+    if node.tag.is_empty() { return node.text.clone() }
+    let out = "<${node.tag}>"
+    for i in 0..node.kids.len() { out.push(dump(d, node.kids[i])) }
+    out.push("</>")
+    out
+}
+
+test "lists and paragraphs with implied end tags" {
+    let d = parse("<ul><li>a<li>b</ul><p>x<p>y<div>z</div>")
+    assert dump(d, 2) == "<body><ul><li>a</><li>b</></><p>x</><p>y</><div>z</></>"
+}
+
+test "table cells close themselves" {
+    let d = parse("<table><tr><td>1<td>2<tr><td>3</table>q")
+    assert dump(d, 2) == "<body><table><tr><td>1</><td>2</></><tr><td>3</></></>q</>"
+}
+
+test "a nested table doesn't close the outer cell" {
+    let d = parse("<table><tr><td><table><tr><td>i</td></tr></table></td><td>d</td></tr></table>")
+    assert dump(d, 2) == "<body><table><tr><td><table><tr><td>i</></></></><td>d</></></></>"
+}
+
+test "entities, attributes, title, script" {
+    let d = parse("<title>A &amp; B</title><script>if(a<b){'</p>'}</script><a href='x?a=1&b=2' class='q  w'>&Ccedil;ay &#305; &#x15F;</a>")
+    assert d.title == "A & B"
+    assert dump(d, 2) == "<body><a>Çay ı ş</></>"
+    let a = d.nodes[2].kids[0]
+    assert d.attr_or(a, "href", "") == "x?a=1&b=2"
+    assert d.nodes[a.to_u64()].classes.len() == 2
+}
+
+test "broken input doesn't crash" {
+    for s in ["<", "</", "<a", "<a b=", "<a b='", "<!--", "<!", "&#;", "&", "<style>", "<p></b></table></td>", "</br>", "<title>x"] {
+        assert parse(s).nodes.len() >= 3
+    }
+}

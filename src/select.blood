@@ -1,0 +1,188 @@
+/// Selecting text on a page: finding positions, extending by word/line, text to copy.
+namespace crimson.select
+
+/// A byte position in paint piece number `nth` of a text node; stays valid when laid out again.
+@derive(Copy, Eq)
+pub struct Pos { node: u32 = 0xffffffff, nth: u32 = 0, at: u64 = 0 }
+
+/// a: where it was pressed, b: where the pointer has come.
+@derive(Copy)
+pub struct Pick { a: Pos = Pos {}, b: Pos = Pos {} }
+
+/// Its equivalent in the paint list: [i0:at0, i1:at1)
+@derive(Copy)
+pub struct Range { on: bool = false, i0: u64 = 0, at0: u64 = 0, i1: u64 = 0, at1: u64 = 0 }
+
+pub fn Pick.some(p: Pick) -> bool { p.a.node != crimson.dom.NONE && p.a != p.b }
+
+/// Selectable text: anything but pseudo-elements, form controls and user-select:none.
+pub fn able(p: crimson.page.Page, i: u64) -> bool {
+    let q = p.out.items[i]
+    let n = q.node.to_u64()
+    q.kind == .Text && n < p.input.styles.base_nodes && p.input.doc.nodes[n].tag.is_empty() && !p.input.styles.list[n].nosel
+}
+
+priv fn pos_of(p: crimson.page.Page, i: u64, at: u64) -> Pos {
+    let n = p.out.items[i].node
+    let nth: u32 = 0
+    for k in 0..i { if p.out.items[k].node == n && p.out.items[k].kind == .Text { nth += 1 } }
+    Pos { node: n, nth, at }
+}
+
+priv fn index_of(p: crimson.page.Page, q: Pos) -> Option<u64> {
+    let nth: u32 = 0
+    let last: Option<u64> = .None
+    for k in 0..p.out.items.len() {
+        if p.out.items[k].node != q.node || p.out.items[k].kind != .Text { continue }
+        last = .Some(k)
+        if nth == q.nth { return last }
+        nth += 1
+    }
+    last
+}
+
+/// The letter boundary nearest to distance `x` in the piece.
+pub fn offset(mut f: crimson.font.Fonts, face: u32, size: f32, spacing: f32, s: str, x: f32) -> u64 needs { crimson.font.Native } {
+    let used: f32 = 0.0
+    let i: u64 = 0
+    while i < s.len() {
+        let (_, k) = crimson.font.scalar(s, i)
+        let w = f.width(face, size, spacing, s[i..i + k])
+        if x < used + w / 2.0 { return i }
+        used += w
+        i += k
+    }
+    i
+}
+
+/// The text position nearest to a point.
+pub fn at_point(p: crimson.page.Page, mut f: crimson.font.Fonts, x: f32, y: f32) -> Option<Pos> needs { crimson.font.Native } {
+    let best: f32 = 100000000.0
+    let hit: Option<u64> = .None
+    for i in 0..p.out.items.len() {
+        if !able(p, i) { continue }
+        let q = p.out.items[i]
+        let yy = if q.fixed { y - p.scroll } else { y }
+        let dy = if yy < q.y { q.y - yy } else if yy > q.y + q.h { yy - q.y - q.h } else { 0.0 }
+        let dx = if x < q.x { q.x - x } else if x > q.x + q.w { x - q.x - q.w } else { 0.0 }
+        let score = dy * 40.0 + dx
+        if score < best {
+            best = score
+            hit = .Some(i)
+        }
+    }
+    let .Some(i) = hit else { return .None }
+    let q = p.out.items[i]
+    .Some(pos_of(p, i, offset(mut f, q.face, q.size, q.spacing, q.text, x - q.x)))
+}
+
+pub fn range(p: crimson.page.Page) -> Range {
+    if !p.pick.some() { return Range {} }
+    let .Some(i) = index_of(p, p.pick.a) else { return Range {} }
+    let .Some(j) = index_of(p, p.pick.b) else { return Range {} }
+    let a = std.num.min(p.pick.a.at, p.out.items[i].text.len())
+    let b = std.num.min(p.pick.b.at, p.out.items[j].text.len())
+    if i < j || (i == j && a < b) { Range { on: true, i0: i, at0: a, i1: j, at1: b } } else { Range { on: a != b || i != j, i0: j, at0: b, i1: i, at1: a } }
+}
+
+/// The selected byte range of a piece.
+pub fn part(r: Range, i: u64, len: u64) -> (u64, u64) {
+    if !r.on || i < r.i0 || i > r.i1 { return (0, 0) }
+    (if i == r.i0 { std.num.min(r.at0, len) } else { 0 }, if i == r.i1 { std.num.min(r.at1, len) } else { len })
+}
+
+priv fn wordy(c: u32) -> bool { c >= 0x80 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// The word around `at` in the text.
+pub fn word(s: str, at: u64) -> (u64, u64) {
+    let a = std.num.min(at, s.len())
+    let b = a
+    while a > 0 {
+        let k = s.floor_char_boundary(a - 1)
+        let (c, _) = crimson.font.scalar(s, k)
+        if !wordy(c) { break }
+        a = k
+    }
+    while b < s.len() {
+        let (c, k) = crimson.font.scalar(s, b)
+        if !wordy(c) { break }
+        b += k
+    }
+    if a == b && b < s.len() {
+        let (_, k) = crimson.font.scalar(s, b)
+        b += k
+    }
+    (a, b)
+}
+
+pub fn pick_word(p: crimson.page.Page, q: Pos) -> Pick {
+    let .Some(i) = index_of(p, q) else { return Pick {} }
+    let (a, b) = word(p.out.items[i].text, q.at)
+    Pick { a: Pos { node: q.node, nth: q.nth, at: a }, b: Pos { node: q.node, nth: q.nth, at: b } }
+}
+
+/// The nearest block the text is in.
+priv fn block_of(p: crimson.page.Page, n: u32) -> u32 {
+    let k = p.input.doc.nodes[n.to_u64()].parent
+    while k != crimson.dom.NONE {
+        let d = p.input.styles.list[k.to_u64()].display
+        if d != .Inline && d != .Contents { return k }
+        k = p.input.doc.nodes[k.to_u64()].parent
+    }
+    0
+}
+
+/// Triple click: all text in the same block.
+pub fn pick_block(p: crimson.page.Page, q: Pos) -> Pick {
+    let .Some(i) = index_of(p, q) else { return Pick {} }
+    let b = block_of(p, q.node)
+    let (lo, hi) = (i, i)
+    for k in 0..p.out.items.len() {
+        if !able(p, k) || block_of(p, p.out.items[k].node) != b { continue }
+        lo = std.num.min(lo, k)
+        hi = std.num.max(hi, k)
+    }
+    Pick { a: pos_of(p, lo, 0), b: pos_of(p, hi, p.out.items[hi].text.len()) }
+}
+
+pub fn everything(p: crimson.page.Page) -> Pick {
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    for k in 0..p.out.items.len() {
+        if !able(p, k) { continue }
+        if first is .None { first = .Some(k) }
+        last = k
+    }
+    let .Some(i) = first else { return Pick {} }
+    Pick { a: pos_of(p, i, 0), b: pos_of(p, last, p.out.items[last].text.len()) }
+}
+
+/// Selected text: lines continuing in the same block are joined with a space, separate blocks with a line break.
+pub fn text(p: crimson.page.Page) -> str {
+    let r = range(p)
+    let out = ""
+    if !r.on { return out }
+    let prev: Option<u64> = .None
+    for i in r.i0..r.i1 + 1 {
+        if !able(p, i) { continue }
+        let q = p.out.items[i]
+        let (a, b) = part(r, i, q.text.len())
+        if b <= a { continue }
+        if prev is .Some(k) {
+            let z = p.out.items[k]
+            let same = std.f32.abs(z.base - q.base) < 3.0
+            if same {
+                if q.x - z.x - z.w > q.size * 0.12 || q.x < z.x { out.push(" ") }
+            } else if block_of(p, z.node) == block_of(p, q.node) { if !out.ends_with(" ") { out.push(" ") } } else { out.push("\n") }
+        }
+        out.push(q.text[a..b])
+        prev = .Some(i)
+    }
+    out
+}
+
+test "word boundary" {
+    assert word("bir ağaç, iki", 6) == (4, 10)
+    assert word("a  b", 1) == (0, 1)
+    assert word("", 0) == (0, 0)
+}

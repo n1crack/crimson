@@ -1,0 +1,231 @@
+/// CSS transitions: when position, transform or opacity changes, the element slides from its old place to the new one.
+/// Layout always gives the final state; a transition only moves the boxes to be painted, it never lays out again.
+namespace crimson.ease
+
+/// Style values watched on an element that has a transition
+pub struct Key { at: [f32; 12], opacity: f32, seen: bool }
+
+/// A running transition
+pub struct Move {
+    node: u32
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    from: f32 = 1.0
+    to: f32 = 1.0
+    /// Opacity that layout wrote into the boxes
+    base: f32 = 1.0
+    start: u64 = 0
+    dur: u64 = 0
+    /// Offset and opacity factor currently applied to the boxes
+    ax: f32 = 0.0
+    ay: f32 = 0.0
+    ao: f32 = 1.0
+    items: Vec<u64> = []
+    clips: Vec<u64> = []
+}
+
+pub struct Ease {
+    keys: Map<u32, Key> = Map.new()
+    moves: Vec<Move> = []
+    /// Elements whose transitions ended: reported to scripts as transitionend
+    ended: Vec<u32> = []
+    /// Time of the last step
+    last: u64 = 0
+    /// Elements that fade out: kept visible until the transition ends (node -> opacity)
+    holds: Map<u32, f32> = Map.new()
+    shown: Vec<bool> = []
+    /// Transitions of kept elements ended: the page must be styled again
+    redo: bool = false
+}
+
+const LIMIT: u64 = 64
+
+priv fn key_of(s: crimson.style.Style) -> Key {
+    let k = Key { at: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], opacity: if s.hidden { 0.0 } else { s.opacity }, seen: !s.hidden }
+    if (s.fade_on & 1) != 0 {
+        for i in 0..4 {
+            k.at[i * 2] = if s.inset[i].auto { -99999.0 } else { s.inset[i].px }
+            k.at[i * 2 + 1] = s.inset[i].pct
+        }
+    }
+    if (s.fade_on & 2) != 0 {
+        k.at[8] = s.move_x.px
+        k.at[9] = s.move_x.pct
+        k.at[10] = s.move_y.px
+        k.at[11] = s.move_y.pct
+    }
+    k
+}
+
+/// cubic-bezier(.25, .1, .25, 1): the default "ease" curve of CSS.
+pub fn curve(t: f32) -> f32 {
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    let u = t
+    for _i in 0..14 {
+        u = (lo + hi) / 2.0
+        let v = 1.0 - u
+        if 0.75 * v * u + u * u * u > t { hi = u } else { lo = u }
+    }
+    let v = 1.0 - u
+    0.3 * v * v * u + 3.0 * v * u * u + u * u * u
+}
+
+/// After style, before layout: elements being hidden stay in the layout until they fade out.
+pub fn hold(mut p: crimson.page.Page) {
+    p.ease.holds = Map.new()
+    let n = p.input.styles.base_nodes
+    if p.live.phase >= 3 {
+        for i in 0..n {
+            let s = p.input.styles.list[i]
+            if s.fade <= 0.0 || (s.fade_on & 4) == 0 || s.display == .None || p.input.doc.nodes[i].tag.is_empty() { continue }
+            if !s.hidden && s.opacity > 0.004 { continue }
+            let id = i.to_u32()
+            let base: f32 = 0.0
+            if p.ease.keys.get_view(id) is .Some(o) { base = o.opacity }
+            for r in p.ease.moves { if r.node == id && r.to <= 0.004 { base = r.base } }
+            if base > 0.004 { p.ease.holds.insert(id, base) }
+        }
+        for id in p.ease.holds.keys_view().to_vec() {
+            p.input.styles.list[id.to_u64()].opacity = p.ease.holds.lookup(id) ?? 1.0
+            show(mut p, id)
+        }
+    }
+    let shown: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n { shown.push(!p.input.styles.list[i].hidden) }
+    p.ease.shown = move shown
+}
+
+priv fn show(mut p: crimson.page.Page, n: u32) {
+    let k = n.to_u64()
+    if k < p.input.styles.base_nodes && (k >= p.ease.shown.len() || !p.ease.shown[k]) { return }
+    p.input.styles.list[k].hidden = false
+    for i in 0..p.input.doc.nodes[k].kids.len() { show(mut p, p.input.doc.nodes[k].kids[i]) }
+}
+
+/// After a new layout: which elements move from where to where? `was`: the previous boxes.
+pub fn plan(mut p: crimson.page.Page, was: Vec<f32>, now: u64) {
+    let step = crimson.live.STRIDE
+    let n = std.num.min(p.input.styles.base_nodes, was.len() / step)
+    let old = std.mem.replace(mut p.ease.keys, Map.new())
+    let running = std.mem.replace(mut p.ease.moves, [])
+    let moves: Vec<Move> = []
+    for i in 0..n {
+        let s = p.input.styles.list[i]
+        if s.fade <= 0.0 || s.display == .None || p.input.doc.nodes[i].tag.is_empty() { continue }
+        let id = i.to_u32()
+        let k = key_of(s)
+        let kept = p.ease.holds.lookup(id)
+        if kept is .Some(_) {
+            k.opacity = 0.0
+            k.seen = false
+        }
+        if p.live.phase >= 4 && old.get_view(id) is .Some(o) && moves.len() < LIMIT {
+            let moved = false
+            for q in 0..12 { if o.at[q] != k.at[q] { moved = true } }
+            let faded = (s.fade_on & 4) != 0 && std.f32.abs(o.opacity - k.opacity) > 0.004
+            let m = Move { node: id, start: now + (s.fade_wait * 1000000.0).to_u64(), dur: (s.fade * 1000000.0).to_u64() }
+            let live = false
+            // An interrupted transition continues from where it is seen at that moment
+            for r in running {
+                if r.node != id { continue }
+                live = true
+                m.from = r.base * r.ao
+                m.to = r.to
+                m.dx = r.ax
+                m.dy = r.ay
+                if !moved && !faded {
+                    m.dx = r.dx
+                    m.dy = r.dy
+                    m.from = r.from
+                    m.start = r.start
+                    m.dur = r.dur
+                }
+            }
+            let b = i * step
+            if moved && was[b + 2] > 0.0 && p.live.boxes[b + 2] > 0.0 {
+                m.dx += was[b] - p.live.boxes[b]
+                m.dy += was[b + 1] - p.live.boxes[b + 1]
+            }
+            if faded {
+                if !live { m.from = o.opacity }
+                m.to = k.opacity
+            } else if !live {
+                m.from = k.opacity
+                m.to = k.opacity
+            }
+            m.base = kept ?? m.to
+            if (k.seen || kept.is_some()) && m.dur > 0 && (std.f32.abs(m.dx) + std.f32.abs(m.dy) > 0.5 || std.f32.abs(m.from - m.to) > 0.004) && m.base > 0.001 { moves.push(move m) }
+        }
+        p.ease.keys.insert(id, move k)
+    }
+    if moves.is_empty() { return }
+    let at: Map<u32, u64> = Map.new()
+    for i in 0..moves.len() { at.insert(moves[i].node, i) }
+    for i in 0..p.out.items.len() {
+        let up = p.out.items[i].node
+        while up != crimson.dom.NONE && up.to_u64() < p.input.doc.nodes.len() {
+            if at.lookup(up) is .Some(z) { moves[z].items.push(i) }
+            up = p.input.doc.nodes[up.to_u64()].parent
+        }
+    }
+    for i in 0..p.out.clips.len() {
+        let up = p.out.clips[i].node
+        while up != crimson.dom.NONE && up.to_u64() < p.input.doc.nodes.len() {
+            if at.lookup(up) is .Some(z) { moves[z].clips.push(i) }
+            up = p.input.doc.nodes[up.to_u64()].parent
+        }
+    }
+    p.ease.moves = move moves
+}
+
+/// Brings transitions to time `now`; true if anything changed.
+pub fn step(mut p: crimson.page.Page, now: u64) -> bool {
+    if p.ease.moves.is_empty() { return false }
+    let moves = std.mem.replace(mut p.ease.moves, [])
+    // If a long task got in between, the transition doesn't jump to its end but continues from where it was
+    let late = if p.ease.last > 0 && now < std.u64.MAX && now > p.ease.last + 34_000_000 { now - p.ease.last - 16_000_000 } else { 0 }
+    let last = p.ease.last
+    p.ease.last = if now < std.u64.MAX { now } else { 0 }
+    for i in 0..moves.len() {
+        if moves[i].start <= last { moves[i].start += late } else if late > 0 && moves[i].start < now { moves[i].start = now }
+        let t = if now <= moves[i].start { 0.0 } else { ((now - moves[i].start).to_f64() / moves[i].dur.to_f64()).to_f32() }
+        let e = curve(t)
+        let x = moves[i].dx * (1.0 - e)
+        let y = moves[i].dy * (1.0 - e)
+        let o = std.num.max((moves[i].from + (moves[i].to - moves[i].from) * e) / moves[i].base, 0.001)
+        let gx = x - moves[i].ax
+        let gy = y - moves[i].ay
+        let go = o / moves[i].ao
+        moves[i].ax = x
+        moves[i].ay = y
+        moves[i].ao = o
+        for k in moves[i].items {
+            if k >= p.out.items.len() { continue }
+            p.out.items[k].x += gx
+            p.out.items[k].y += gy
+            p.out.items[k].base += gy
+            p.out.items[k].opacity *= go
+        }
+        for k in moves[i].clips {
+            if k >= p.out.clips.len() { continue }
+            p.out.clips[k].x += gx
+            p.out.clips[k].y += gy
+        }
+        if t >= 1.0 {
+            p.ease.ended.push(moves[i].node)
+            if p.ease.holds.contains(moves[i].node) { p.ease.redo = true }
+            moves[i].dur = 0
+        }
+    }
+    moves.retain { m => m.dur > 0 }
+    p.ease.moves = move moves
+    true
+}
+
+test "the transition curve rests at the ends and moves in between" {
+    assert curve(0.0) == 0.0 && curve(1.0) == 1.0
+    assert curve(0.5) > 0.79 && curve(0.5) < 0.82
+}

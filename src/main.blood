@@ -1,0 +1,3136 @@
+/// Crimson: window, toolbar and event loop.
+namespace crimson
+
+/// Height of the top bar. The page card's place isn't fixed: App.plan() gives it (crimson.shell)
+const TOP: f32 = crimson.shell.TOP
+/// Downloads and image decodes running at the same time
+const WORKERS: u64 = 12
+
+/// The window measures the layout depends on
+@derive(Copy)
+priv struct Seen { w: i32 = 0, h: i32 = 0, zoom: f32 = 0.0, debug: bool = false, wide: bool = false }
+
+/// A tab's own state. That of the active tab lives in the App fields and its place here is empty.
+priv struct Tab {
+    id: u64 = 0
+    /// Opening animation: 0 new, 1 full height
+    grow: f32 = 1.0
+    page: crimson.page.Page = crimson.page.Page {}
+    back: Vec<(str, f32)> = []
+    fwd: Vec<(str, f32)> = []
+    addr: str = ""
+    gen: u64 = 0
+    loading: bool = false
+    want_scroll: f32 = 0.0
+    style_dirty: bool = false
+    layout_dirty: bool = false
+    started: u64 = 0
+    anchor: str = ""
+    reqs: Vec<crimson.debug.Request> = []
+    times: crimson.debug.Times = crimson.debug.Times {}
+    nav_at: u64 = 0
+    seen: Seen = Seen {}
+}
+
+/// Mouse job: 1 start selection, 2 extend selection, 3 word, 4 block, 5 caret in field, 6 extend in field, 7 caret in address, 8 extend in address, 9 word in field, 10 word in address
+@derive(Copy)
+priv struct Ask { kind: u8, x: f32, y: f32 }
+
+priv struct App {
+    tabs: Vec<Tab> = [Tab {}]
+    cur: u64 = 0
+    /// Permanent number of the active tab
+    id: u64 = 0
+    /// Navigation and tab counter, never repeated across tabs
+    seq: u64 = 0
+    closed: Vec<str> = []
+    /// A new empty tab was opened: the address field should be ready for typing
+    fresh: bool = false
+    quit: bool = false
+    /// Ctrl was held at the last press
+    ctrl: bool = false
+    /// Window measures the page was last laid out with
+    seen: Seen = Seen {}
+    /// The tab the agent works in
+    agent_home: u64 = 0
+    page: crimson.page.Page = crimson.page.Page {}
+    back: Vec<(str, f32)> = []
+    fwd: Vec<(str, f32)> = []
+    /// Text of the address bar
+    addr: str = ""
+    editing: bool = false
+    caret: u64 = 0
+    /// Fixed end of the selection in the address field
+    mark: u64 = 0
+    /// Mouse jobs that need text measurements: done in the loop
+    asks: Vec<Ask> = []
+    /// Mouse held: 1 selection on the page, 2 form field, 3 address field
+    hold: u8 = 0
+    /// A press that counts as a click on release; becomes a selection if it moves
+    down: bool = false
+    down_x: f32 = 0.0
+    down_y: f32 = 0.0
+    down_ctrl: bool = false
+    down_at: u64 = 0
+    clicks: u32 = 0
+    /// Page scripts run
+    js: bool = true
+    /// Script engines to be closed
+    dead: Vec<u64> = []
+    /// Video decoders to be closed
+    reels: Vec<u64> = []
+    /// Origin -> storage (memory only)
+    stores: Map<str, str> = Map.new()
+    /// Navigations the script started in a row (a brake on endless redirects)
+    hops: u32 = 0
+    hop_at: u64 = 0
+    gen: u64 = 0
+    loading: bool = false
+    want_scroll: f32 = 0.0
+    /// The next navigation is a form submission
+    post: bool = false
+    body: str = ""
+    /// The page the open web fonts belong to
+    font_gen: u64 = 0
+    hover: str = ""
+    zoom: f32 = 1.0
+    w: i32 = 1180
+    h: i32 = 800
+    mx: f32 = 0.0
+    my: f32 = 0.0
+    dirty: bool = true
+    /// The script changed the page in answer to a click or key
+    nudged: bool = false
+    /// The left button is held on the page
+    pressed: bool = false
+    /// Time of the last scroll and the position painted then
+    slid_at: u64 = 0
+    slid: f32 = 0.0
+    /// :hover is looked at again when scrolling stops
+    hover_late: bool = false
+    style_dirty: bool = false
+    layout_dirty: bool = false
+    last_layout: u64 = 0
+    started: u64 = 0
+    menu: crimson.menu.Menu = crimson.menu.Menu {}
+    /// Clipboard jobs for the window loop
+    copy: str = ""
+    paste: bool = false
+    paste_go: bool = false
+    debug: bool = false
+    stats: crimson.debug.Stats = crimson.debug.Stats {}
+    times: crimson.debug.Times = crimson.debug.Times {}
+    reqs: Vec<crimson.debug.Request> = []
+    panel: crimson.debug.Panel = crimson.debug.Panel {}
+    nav_at: u64 = 0
+    /// The inspected node; dom.NONE if none
+    picked: u32 = crimson.dom.NONE
+    /// The scroll bar is being dragged; distance of the held point from the thumb's top
+    drag: bool = false
+    /// The #target followed while loading; dropped when the user scrolls
+    anchor: str = ""
+    grip: f32 = 0.0
+    /// Without a window: no transition animations
+    still: bool = false
+    blink_at: u64 = 0
+    icons: crimson.icons.Icons = crimson.icons.Icons {}
+    prefs: crimson.look.Prefs = crimson.look.Prefs {}
+    look: crimson.look.Look = crimson.look.Look {}
+    /// Settings changed: to be written to disk
+    save: bool = false
+    /// The window buttons and title bar are ours
+    own: bool = false
+    /// Request to the window manager: 0..7 resize from an edge, 8 move, 20 minimize, 21 maximize, 22 refresh the frame; 99 none
+    wish: u64 = 99
+    /// (Animated) tab step in the rail; 0 goes straight to the target
+    step_now: f32 = 0.0
+    /// Scroll of the rail when the tabs don't fit
+    slide: f32 = 0.0
+    /// Interface element under the pointer; repainted when it changes
+    warm: u64 = 0
+    /// The shrinking gap where a tab was closed
+    gap: f32 = 0.0
+    gap_at: u64 = 0
+    anim_at: u64 = 0
+    /// Last change of size
+    sized_at: u64 = 0
+    /// The old picture kept on screen until the new page is ready (below the top bar)
+    held: Vec<u32> = []
+    agent: crimson.agent.Agent = crimson.agent.Agent {}
+    now: u64 = 0
+}
+
+priv fn worker(jobs: std.sync.Channel<crimson.net.Job>, replies: std.sync.Channel<crimson.net.Reply>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, crimson.js.Prep } {
+    loop {
+        let j = jobs.recv() catch { _ => { return } }
+        let module = j.module
+        let r = crimson.net.fetch(j)
+        crimson.live.prepare(r, module)
+        let _ = replies.send(move r)
+    }
+}
+
+priv fn send_all(jobs: std.sync.Channel<crimson.net.Job>, mut list: Vec<crimson.net.Job>) needs { std.tasks.Tasks } {
+    let v = std.mem.replace(mut list, [])
+    for j in move v { let _ = jobs.send(move j) }
+}
+
+/// Goes to a new address; the old page stays on screen until the new one arrives.
+priv fn App.go(mut a: App, url: str, push: bool, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    if url.is_empty() { return }
+    if url.starts_with("crimson:") {
+        a.inner(url, push, jobs)
+        return
+    }
+    let base = url[..(url.find("#") catch { _ => url.len() })]
+    let cur = a.page.url[..(a.page.url.find("#") catch { _ => a.page.url.len() })]
+    if push && base.len() < url.len() && base == cur && a.page.ready {
+        let id = url[base.len() + 1..]
+        let name = ""
+        std.url.decode_component(id, mut name) catch { _ => { name = "$id" } }
+        a.back.push((a.page.url.clone(), a.page.scroll))
+        a.fwd.clear()
+        a.page.url = "$url"
+        a.addr = "$url"
+        a.jump(name)
+        let to = a.page.url.clone()
+        let _ = a.tell("url", to, "", jobs)
+        return
+    }
+    if push && !a.page.url.is_empty() {
+        a.back.push((a.page.url.clone(), a.page.scroll))
+        a.fwd.clear()
+    }
+    if push { a.want_scroll = 0.0 }
+    a.seq += 1
+    a.gen = a.seq
+    a.addr = "$url"
+    a.editing = false
+    a.loading = true
+    a.dirty = true
+    a.hover = ""
+    a.reqs.clear()
+    a.anchor = ""
+    a.panel.top = 0
+    a.panel.row = 0
+    a.menu.open = false
+    a.nav_at = std.sys.Clock.now()
+    let post = std.mem.replace(mut a.post, false)
+    let body = std.mem.replace(mut a.body, "")
+    let _ = jobs.send(crimson.net.Job { gen: a.gen, what: .Page, key: 0, url: "$url", post, body })
+}
+
+priv fn App.jump(mut a: App, id: str) {
+    for i in 0..a.page.input.doc.nodes.len() {
+        if a.page.input.doc.nodes[i].id == id {
+            if a.page.top_of(i.to_u32()) is .Some(y) { a.page.scroll = y }
+            break
+        }
+    }
+    a.clamp()
+    a.dirty = true
+}
+
+/// Bottom limit of the rail and the page card (window pixels): above the panel if it is open.
+priv fn App.bottom(a: App) -> f32 { a.h.to_f32() - (if a.debug { a.panel.h } else { 0.0 }) }
+
+/// Current layout of the window: rail, top bar, page card.
+priv fn App.plan(a: App) -> crimson.shell.Plan { crimson.shell.Plan.of(a.w.to_f32(), a.h.to_f32(), a.bottom(), a.own).widen(a.prefs.wide) }
+
+/// A window point as a point on the page (accounting for scroll and zoom).
+priv fn App.spot(a: App, x: f32, y: f32) -> (f32, f32) {
+    let (x0, y0, _, _) = a.plan().card()
+    ((x - x0) / a.zoom, (y - y0) / a.zoom + a.page.scroll)
+}
+
+/// The width the page is laid out at (CSS pixels).
+priv fn App.view_w(a: App) -> f32 {
+    let (x0, _, x1, _) = a.plan().card()
+    (x1 - x0) / a.zoom - crimson.shell.STRIP
+}
+
+/// Has the visible images decoded.
+priv fn App.stream(mut a: App, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks } {
+    if !a.page.ready { return }
+    let more: Vec<crimson.net.Job> = []
+    let (vh, zoom) = (a.view_h(), a.zoom)
+    a.page.stream(vh, zoom, mut more)
+    send_all(jobs, mut more)
+}
+
+priv fn App.view_h(a: App) -> f32 {
+    let (_, y0, _, y1) = a.plan().card()
+    std.num.max(y1 - y0, 40.0) / a.zoom
+}
+
+/// Scroll channel: (top, height). Doesn't enter the card's round corners.
+priv fn App.track(a: App) -> (f32, f32) {
+    let (_, y0, _, y1) = a.plan().card()
+    (y0 + 3.0, std.num.max(y1 - y0 - 6.0, 1.0))
+}
+
+/// Scroll thumb: (top, height), window pixels.
+priv fn App.thumb(a: App) -> (f32, f32) {
+    let (top, track) = a.track()
+    let vh = a.view_h()
+    if a.page.out.height <= vh { return (top, track) }
+    let th = std.num.min(std.num.max(track * vh / a.page.out.height, 30.0), track)
+    (top + (track - th) * a.page.scroll / (a.page.out.height - vh), th)
+}
+
+priv fn App.on_page(a: App, x: f32, y: f32) -> bool {
+    let (x0, y0, x1, y1) = a.plan().card()
+    x >= x0 && x < x1 - crimson.shell.STRIP && y > y0 && y < y1
+}
+
+/// Is the point on the scroll bar? The ground right of the card counts too: a pointer pushed to the edge holds the bar.
+priv fn App.on_bar(a: App, x: f32, y: f32) -> bool {
+    let (_, y0, x1, y1) = a.plan().card()
+    x >= x1 - crimson.shell.STRIP && y >= y0 && y < y1
+}
+
+/// The cursor for where the pointer is: 0 arrow, 1 hand, 2 text.
+priv fn App.shape(a: App) -> u8 {
+    if a.drag { return 0 }
+    if a.hold == 0 && !a.menu.open { match a.rim_at(a.mx, a.my) {
+        0 => return 12, 1 => return 8, 2 => return 13, 3 => return 7, 4 => return 15, 5 => return 8, 6 => return 14, 7 => return 7,
+        _ => {}
+    } }
+    if a.pause_hit(a.mx, a.my) { return 1 }
+    if a.menu.open { return if a.menu.at(a.mx, a.my) is .Some(_) { 1 } else { 0 } }
+    if a.panel.drag != 0 || (a.debug && a.my >= a.bottom()) { return a.panel.shape(a.mx, a.my - a.bottom(), a.w.to_f32()) }
+    if a.hold != 0 { return 2 }
+    let p = a.plan()
+    if a.my < TOP { return if p.knob_at(a.mx, a.my) != 9 { 0 } else if p.button_at(a.mx, a.my) != 9 { 1 } else if p.in_field(a.mx, a.my) { 2 } else { 0 } }
+    if a.mx < p.rail { return if a.tab_at(a.mx, a.my) is .Some(_) || p.button_at(a.mx, a.my) != 9 { 1 } else { 0 } }
+    if !a.on_page(a.mx, a.my) || !a.page.ready { return 0 }
+    if !a.hover.is_empty() { return 1 }
+    let (px, py) = a.spot(a.mx, a.my)
+    a.page.shape_at(px, py)
+}
+
+/// Moves the dragged thumb to the pointer's `y`.
+priv fn App.drag_to(mut a: App, y: f32) {
+    let (_, th) = a.thumb()
+    let (top, track) = a.track()
+    let free = track - th
+    if free > 0.0 { a.page.scroll = (y - a.grip - top) / free * (a.page.out.height - a.view_h()) }
+    a.clamp()
+    a.dirty = true
+}
+
+priv fn App.set_debug(mut a: App, on: bool) {
+    a.debug = on
+    a.stats = crimson.debug.Stats {}
+    a.panel.typing = false
+    if !on { a.picked = crimson.dom.NONE }
+    a.style_dirty = true
+    a.dirty = true
+}
+
+priv fn App.clamp(mut a: App) {
+    a.page.scroll = std.num.max(std.num.min(a.page.scroll, a.page.out.height - a.view_h()), 0.0)
+}
+
+priv fn App.history(mut a: App, backward: bool, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let got = if backward { (try a.back.pop()).ok() } else { (try a.fwd.pop()).ok() }
+    let .Some(e) = got else { return }
+    let here = (a.page.url.clone(), a.page.scroll)
+    if backward { a.fwd.push(here) } else { a.back.push(here) }
+    a.want_scroll = e.1
+    a.go(e.0, false, jobs)
+}
+
+/// Gives an answer to the tab it belongs to; a background tab only stores the data and is styled when it comes to the front.
+priv fn App.receive(mut a: App, move r: crimson.net.Reply, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    if r.gen == a.gen {
+        a.accept(move r, jobs)
+        return
+    }
+    for i in 0..a.tabs.len() {
+        if i == a.cur || a.tabs[i].gen != r.gen { continue }
+        let here = a.cur
+        let picked = a.picked
+        a.enter(i)
+        a.accept(move r, jobs)
+        a.enter(here)
+        a.picked = picked
+        return
+    }
+}
+
+priv fn App.accept(mut a: App, move r: crimson.net.Reply, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    if r.what != .Decode && !r.asked.starts_with("data:") && !r.asked.starts_with("crimson:") && a.reqs.len() < 1000 {
+        a.reqs.push(crimson.debug.Request { what: r.what, status: r.status, ms: r.ms, size: r.size, at: (std.sys.Clock.now() - a.nav_at) / 1000000, url: r.asked.clone(), error: r.error.clone() })
+    }
+    let more: Vec<crimson.net.Job> = []
+    if r.what == .Page {
+        if a.addr == r.asked { a.addr = r.url.clone() }
+        let frag = r.asked.find("#") catch { _ => r.asked.len() }
+        let tail = "${r.asked[frag..]}"
+        if a.page.live.js != 0 { a.dead.push(a.page.live.js) }
+        crimson.film.leave(mut a.page, mut a.reels)
+        a.page = crimson.page.build(r, a.js && (r.url.starts_with("http") || r.url.starts_with("file:")), a.prefs.guard, mut more)
+        a.page.live.store = a.stores.get_cloned(crimson.net.origin_of(a.page.url)) ?? ""
+        if !tail.is_empty() && !a.page.url.contains("#") { a.page.url.push(tail) }
+        a.loading = false
+        a.style_dirty = true
+        a.started = std.sys.Clock.now()
+        a.picked = crimson.dom.NONE
+        a.times = crimson.debug.Times {}
+    } else if r.what == .Js {
+        crimson.live.arrived(mut a.page, r, mut more)
+    } else if r.what == .Video {
+        if crimson.film.arrived(mut a.page, r) { a.layout_dirty = true }
+    } else if r.what == .Xhr {
+        if a.page.live.nets > 0 { a.page.live.nets -= 1 }
+        if !r.error.is_empty() { crimson.live.log(mut a.page, 2, "${r.asked}: ${r.error}") }
+        let head = std.text.join(["${r.key}", "${r.status}", r.url.clone(), r.kind.clone(), r.error.clone()], "\x1f")
+        a.note("reply", head, crimson.text.decode(r.body, if crimson.text.lower(r.kind).contains("charset") { r.kind.clone() } else { "text/plain; charset=utf-8" }), jobs)
+    } else {
+        let css = r.what == .Css
+        if a.page.receive(move r, mut more) {
+            if css { a.style_dirty = true } else { a.layout_dirty = true }
+        }
+    }
+    a.dirty = true
+    send_all(jobs, mut more)
+}
+
+/// Gives an event to the page's scripts; true if a script prevented the default behavior.
+priv fn App.tell(mut a: App, op: str, x: str, y: str, jobs: std.sync.Channel<crimson.net.Job>) -> bool needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    if a.page.live.js == 0 { return false }
+    a.page.live.since = std.sys.Clock.now()
+    let more: Vec<crimson.net.Job> = []
+    let acts: Vec<crimson.live.Act> = []
+    let r = crimson.live.turn(mut a.page, op, x, y, 2000, mut more, mut acts)
+    send_all(jobs, mut more)
+    if r.changed {
+        a.style_dirty = true
+        if op == "mouse" || op == "key" { a.nudged = true }
+    }
+    a.obey(acts, jobs)
+    r.prevented
+}
+
+/// An event whose answer isn't awaited: delivered when the script is free, the window doesn't wait.
+priv fn App.note(mut a: App, op: str, x: str, y: str, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    if a.page.live.js == 0 { return }
+    if a.page.live.split { a.page.live.queue.push(crimson.live.Note { op: op.clone(), a: x.clone(), b: y.clone() }) } else { let _ = a.tell(op, x, y, jobs) }
+}
+
+/// Mouse event: x, y are window coordinates.
+priv fn App.tell_mouse(mut a: App, kind: str, n: u32, x: f32, y: f32, jobs: std.sync.Channel<crimson.net.Job>) -> bool needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    if a.page.live.js == 0 { return false }
+    let (x0, y0, _, _) = a.plan().card()
+    let arg = std.text.join([kind.clone(), "$n", "${(x - x0) / a.zoom}", "${(y - y0) / a.zoom}", if kind == "contextmenu" { "2" } else { "0" }, if a.pressed { "1" } else { "" }, if a.ctrl { "1" } else { "0" }], "\x1f")
+    // The answer to a mouse move isn't awaited (only the last one is delivered); the wheel waits only if the page can stop it
+    if a.page.live.split && (kind == "move" || (kind.starts_with("wheel") && (!a.page.live.wheel || crimson.live.busy(a.page)))) {
+        let q = a.page.live.queue.len()
+        if q > 0 && kind == "move" && a.page.live.queue[q - 1].op == "mouse" && a.page.live.queue[q - 1].a.starts_with("move") { a.page.live.queue[q - 1].a = arg } else { a.page.live.queue.push(crimson.live.Note { op: "mouse", a: arg }) }
+        return false
+    }
+    a.tell("mouse", arg, "", jobs)
+}
+
+/// The wheel goes to the script first, then to scrolling inside a box; true if either used it.
+priv fn App.wheel(mut a: App, x: f32, y: f32, by: f32, jobs: std.sync.Channel<crimson.net.Job>) -> bool needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let (px, py) = a.spot(x, y)
+    if a.page.live.js != 0 {
+        let (n, _) = a.page.node_at(px, py)
+        if n != 0 && a.tell_mouse(if by < 0.0 { "wheelup" } else { "wheeldown" }, n, x, y, jobs) { return true }
+    }
+    let .Some(n) = a.page.roll(px, py, by / a.zoom) else { return false }
+    if n != crimson.dom.NONE {
+        a.layout_dirty = true
+        let off = a.page.input.rolls.lookup(n) ?? 0.0
+        a.note("rolled", "$n", "$off", jobs)
+    }
+    true
+}
+
+/// Refreshes the :hover styles if the element under the pointer changed.
+priv fn App.hover_page(mut a: App) needs { std.sys.Clock } {
+    if !a.page.ready || a.drag || a.hold != 0 || a.panel.drag != 0 { return }
+    // While the page slides under the pointer it isn't restyled at every step, only when it stops
+    if std.sys.Clock.now() < a.slid_at + 120_000_000 {
+        a.hover_late = true
+        return
+    }
+    a.hover_late = false
+    let n = crimson.dom.NONE
+    if a.on_page(a.mx, a.my) && !a.menu.open {
+        let (px, py) = a.spot(a.mx, a.my)
+        let (hit, _) = a.page.node_at(px, py)
+        if hit != 0 { n = hit }
+    }
+    if a.page.hover(n) {
+        a.style_dirty = true
+        a.nudged = true
+    }
+}
+
+/// Advances CSS transitions; true if any is running. Without a window, transitions finish at once.
+priv fn App.glide(mut a: App, jobs: std.sync.Channel<crimson.net.Job>) -> bool needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let on = crimson.ease.step(mut a.page, if a.still || !a.prefs.motion { std.u64.MAX } else { std.sys.Clock.now() })
+    for n in std.mem.take(mut a.page.ease.ended) { a.note("transition", "$n", "", jobs) }
+    if std.mem.replace(mut a.page.ease.redo, false) { a.style_dirty = true }
+    if on { a.dirty = true }
+    on
+}
+
+/// Runs the scripts' waiting jobs without exceeding the frame's share; true if a job remains to run at once.
+priv fn App.script(mut a: App, jobs: std.sync.Channel<crimson.net.Job>) -> bool needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    for h in std.mem.take(mut a.dead) { crimson.js.Engine.drop(h) }
+    for h in std.mem.take(mut a.reels) { crimson.js.Engine.vid_close(h) }
+    if !a.page.live.on || a.loading { return false }
+    a.page.live.split = !a.still
+    if crimson.live.busy(a.page) { return false }
+    if a.page.live.js != 0 && a.page.live.focus != a.page.input.focus {
+        let old = a.page.live.focus
+        let new = a.page.input.focus
+        if a.page.live.typed && old != crimson.dom.NONE { let _ = a.tell("change", "$old", "", jobs) }
+        a.page.live.typed = false
+        a.page.live.focus = new
+        let _ = a.tell("focus", if new == crimson.dom.NONE { "-1" } else { "$new" }, "", jobs)
+    }
+    let t = std.sys.Clock.now()
+    let lines = a.page.console.len()
+    let more_left = false
+    loop {
+        let more: Vec<crimson.net.Job> = []
+        let acts: Vec<crimson.live.Act> = []
+        let changed = false
+        let go = crimson.live.step(mut a.page, mut more, mut acts, mut changed)
+        send_all(jobs, mut more)
+        if changed { a.style_dirty = true }
+        more_left = go || changed
+        a.obey(acts, jobs)
+        if !go || a.loading || std.sys.Clock.now() > t + 12_000_000 { break }
+    }
+    if a.page.live.store_new {
+        a.page.live.store_new = false
+        let k = crimson.net.origin_of(a.page.url)
+        if k != "null" && a.page.live.store.len() < 5000000 { a.stores.insert(k, a.page.live.store.clone()) }
+    }
+    if a.debug && a.page.console.len() != lines { a.dirty = true }
+    more_left && !a.loading
+}
+
+/// Does what the script asks of the window.
+priv fn App.obey(mut a: App, acts: Vec<crimson.live.Act>, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    for x in acts {
+        match x {
+            .Go { url, how } => {
+                if !a.openable(url) { continue }
+                let now = std.sys.Clock.now()
+                if now > a.hop_at + 10_000_000_000 { a.hops = 0 }
+                a.hop_at = now
+                a.hops += 1
+                if a.hops > 6 {
+                    crimson.live.log(mut a.page, 2, "The page keeps redirecting, stopped: $url")
+                    continue
+                }
+                let u = url.clone()
+                a.go(u, how == 0, jobs)
+                return
+            }
+            .Url { url, replace } => {
+                if !replace { a.back.push((a.page.url.clone(), a.page.scroll)) }
+                a.page.url = url.clone()
+                if !a.editing { a.addr = url.clone() }
+                a.dirty = true
+            }
+            .Step { back } => {
+                a.history(back, jobs)
+                return
+            }
+            .Scroll { y } => {
+                a.page.scroll = y
+                a.clamp()
+                a.page.live.scroll = -1.0
+                a.dirty = true
+            }
+            .Roll { node, y } => {
+                if a.page.out.rolls.lookup(node) is .Some(most) {
+                    a.page.input.rolls.insert(node, std.num.clamp(y, 0.0, most))
+                    a.layout_dirty = true
+                }
+            }
+            .Focus { node } => {
+                let to = if node != crimson.dom.NONE && crimson.form.typable(a.page.input.doc, node) { node } else { crimson.dom.NONE }
+                if to != a.page.input.focus && !a.editing { a.focus(to) }
+                a.page.live.focus = a.page.input.focus
+            }
+            .Submit { form } => {
+                let r = crimson.form.submit(a.page.input.doc, form, crimson.dom.NONE)
+                let _ = a.outcome(r, jobs)
+            }
+            .Open { url } => if a.openable(url) {
+                let u = url.clone()
+                a.open_tab(u, true, jobs)
+                return
+            },
+            .Click { node } => {
+                let n = node
+                let _ = a.default_click(n, false, jobs)
+            }
+            .Clip { text } => { a.copy = text.clone() }
+            .Jump { id } => {
+                let i = id.clone()
+                a.jump(i)
+            }
+        }
+    }
+}
+
+/// The default action of a click on the page: form control, submit or link. False if there is nothing to do.
+priv fn App.default_click(mut a: App, n: u32, ctrl: bool, jobs: std.sync.Channel<crimson.net.Job>) -> bool needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    if n.to_u64() >= a.page.input.doc.nodes.len() { return false }
+    let live = a.page.live.js != 0
+    if !ctrl {
+        let (form, by) = crimson.form.sender(a.page.input.doc, n)
+        if live && form != crimson.dom.NONE && a.tell("submit", "$form", "$by", jobs) { return true }
+        let was: Vec<u32> = []
+        if live { a.checked(mut was) }
+        let r = crimson.form.click(mut a.page.input.doc, n)
+        let flipped = live && r is .Changed
+        let done = a.outcome(r, jobs)
+        if flipped {
+            let now: Vec<u32> = []
+            a.checked(mut now)
+            for k in now { if !was.contains(k) { let _ = a.tell("change", "$k", "+", jobs) } }
+            for k in was { if !now.contains(k) && crimson.text.lower(a.page.input.doc.attr_or(k, "type", "")) == "checkbox" { let _ = a.tell("change", "$k", "-", jobs) } }
+        }
+        if done { return true }
+        if a.page.input.doc.nodes[n.to_u64()].tag == "video" && a.page.film_of.contains(n.to_u64()) && a.page.input.doc.closest(n, "a") == crimson.dom.NONE {
+            let on = !crimson.film.playing(a.page.input, n)
+            a.page.input.plays.insert(n, on)
+            a.layout_dirty = true
+            return true
+        }
+    }
+    let link = a.page.input.doc.closest(n, "a")
+    if link == crimson.dom.NONE { return false }
+    let .Some(h) = a.page.input.doc.attr(link, "href") else { return false }
+    if crimson.text.lower(h.trim()).starts_with("javascript:") {
+        let code = ""
+        std.url.decode_component(h.trim()[11..], mut code) catch { _ => { code = "${h.trim()[11..]}" } }
+        let _ = a.tell("run", code, "", jobs)
+        return true
+    }
+    let u = crimson.net.resolve(a.page.input.doc.base, h)
+    if u.is_empty() || !a.openable(u) { return false }
+    a.follow(u, ctrl, crimson.text.lower(a.page.input.doc.attr_or(link, "target", "")) == "_blank", jobs)
+    true
+}
+
+priv fn App.checked(a: App, mut out: Vec<u32>) {
+    for i in 0..a.page.input.doc.nodes.len() { if a.page.input.doc.nodes[i].tag == "input" && a.page.input.doc.has(i.to_u32(), "checked") { out.push(i.to_u32()) } }
+}
+
+/// Does the pending style/layout work.
+priv fn App.update(mut a: App, ua: crimson.css.Sheet, mut f: crimson.font.Fonts, jobs: std.sync.Channel<crimson.net.Job>) needs { crimson.font.Native, std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    if a.page.ready && a.times.full == 0 && !a.style_dirty && !a.layout_dirty && a.page.left_css == 0 && a.page.left_pics == 0 {
+        a.times.full = std.num.max((std.sys.Clock.now() - a.nav_at) / 1000000, 1)
+        if a.debug { a.dirty = true }
+    }
+    if !a.style_dirty && !a.layout_dirty { return }
+    let now = std.sys.Clock.now()
+    // Don't show an unstyled page before the style sheets arrive (4 s at most)
+    if a.page.left_css > 0 && now < a.started + 4_000_000_000 { return }
+    // The answer to a user's click isn't delayed
+    let hurry = a.nudged && a.page.ready
+    if !hurry && a.page.ready && a.page.left_pics > 0 && now < a.last_layout + 200_000_000 { return }
+    // Keep painting while scrolling: the interval between restyles gets longer
+    if a.page.ready && a.page.live.phase >= 3 && now < a.slid_at + 120_000_000 && now < a.last_layout + 500_000_000 { return }
+    // Laying out again at every change while scripts make many in a row
+    if !hurry && a.page.ready && a.page.live.js != 0 && now < a.last_layout + (if a.page.live.phase < 3 { 150_000_000 } else { ((a.times.style + a.times.layout) * 2000000.0).to_u64() }) { return }
+    if a.page.ready && now < a.sized_at + 120_000_000 && now < a.last_layout + ((a.times.style + a.times.layout) * 4000000.0).to_u64() { return }
+    if a.style_dirty {
+        a.times.script = a.page.live.spent.to_f32() / 1000000.0
+        let more: Vec<crimson.net.Job> = []
+        a.page.system = f.system
+        a.page.restyle(ua, a.view_w(), a.view_h(), mut more)
+        send_all(jobs, mut more)
+        a.times.style = (std.sys.Clock.now() - now).to_f32() / 1000000.0
+    }
+    let mid = std.sys.Clock.now()
+    if a.font_gen != a.page.gen {
+        let old = a.font_gen
+        a.font_gen = a.page.gen
+        let data = f.drop_web()
+        // A background tab takes its fonts back so that they aren't downloaded again when it comes to the front
+        for i in 0..a.tabs.len() { if i != a.cur && a.tabs[i].page.gen == old && data.len() > 0 {
+            a.tabs[i].page.keep_fonts(move data)
+            break
+        } }
+    }
+    a.page.apply_fonts(mut f)
+    let first = !a.page.ready
+    let was = std.mem.take(mut a.page.live.boxes)
+    if a.page.live.on && a.style_dirty && !a.still && a.prefs.motion { crimson.ease.hold(mut a.page) }
+    a.page.relayout(mut f)
+    if a.page.live.on { crimson.ease.plan(mut a.page, was, std.sys.Clock.now()) }
+    a.style_dirty = false
+    a.layout_dirty = false
+    a.nudged = false
+    a.last_layout = std.sys.Clock.now()
+    a.seen = Seen { w: a.w, h: a.h, zoom: a.zoom, debug: a.debug, wide: a.plan().wide }
+    a.times.layout = (a.last_layout - mid).to_f32() / 1000000.0
+    a.times.passes += 1
+    a.times.style_sum += (mid - now).to_f32() / 1000000.0
+    a.times.layout_sum += a.times.layout
+    if first { a.times.first = (a.last_layout - a.nav_at) / 1000000 }
+    if first {
+        a.page.scroll = a.want_scroll
+        let at = a.page.url.find("#") catch { _ => a.page.url.len() }
+        if at + 1 < a.page.url.len() && a.want_scroll == 0.0 {
+            let name = ""
+            std.url.decode_component(a.page.url[at + 1..], mut name) catch { _ => () }
+            a.anchor = name
+        }
+    }
+    if !a.anchor.is_empty() {
+        let to = a.anchor.clone()
+        a.jump(to)
+    }
+    a.clamp()
+    a.dirty = true
+}
+
+/// A tool button (their places are in crimson.shell.Plan.button); `lit` is a button that is on.
+priv fn App.button(a: App, mut c: crimson.paint.Canvas, i: u64, icon: crimson.icons.Icon, on: bool, lit: bool) {
+    let p = a.plan()
+    if !p.fits(i) { return }
+    let (x, y) = p.button(i)
+    let hot = !a.menu.open && p.button_at(a.mx, a.my) == i
+    if (hot && on) || lit { c.round(x - 16.0, y - 16.0, 32.0, 32.0, 9.0, if lit { a.look.tint } else { a.look.over }) }
+    a.icons.draw(mut c, icon, x, y, if lit { a.look.accent } else if on { a.look.ink } else { a.look.faint })
+}
+
+/// "https://site.com/path" -> (hidden prefix, site, rest)
+priv fn url_parts(u: str) -> (str, str, str) {
+    let i = u.find("://") catch { _ => return ("", "$u", "") }
+    let from = i + 3
+    let e = from
+    while e < u.len() && u.byte(e) != '/' && u.byte(e) != '?' && u.byte(e) != '#' { e += 1 }
+    ("${u[..from]}", "${u[from..e]}", if u[e..] == "/" { "" } else { "${u[e..]}" })
+}
+
+/// Canvas background: html, or body (so that the scroll bar's channel has the page's color).
+priv fn App.page_ground(a: App) -> u32 {
+    if a.page.input.styles.list.len() <= 2 { return 0xffffffff }
+    let hb = a.page.input.styles.list[0].bg
+    let bb = a.page.input.styles.list[2].bg
+    (if (hb >> 24) != 0 { hb } else if (bb >> 24) != 0 { bb } else { 0xffffffff }) | 0xff000000
+}
+
+/// The agent's pause button: at the right end of the address field, (x, y, width, height).
+priv fn App.pause_box(a: App) -> Option<(f32, f32, f32, f32)> {
+    if !a.agent.on || !a.agent.visible || !a.agent.shown || a.editing { return .None }
+    let (fx, fw) = a.plan().field()
+    .Some((fx + fw - 82.0, 10.0, 76.0, 24.0))
+}
+
+priv fn App.pause_hit(a: App, x: f32, y: f32) -> bool {
+    let .Some(b) = a.pause_box() else { return false }
+    x >= b.0 && x < b.0 + b.2 && y >= b.1 && y < b.1 + b.3
+}
+
+/// The agent's color: its light tone is readable in the dark theme.
+priv fn App.agent_tone(a: App) -> u32 { if a.prefs.dark { 0xffa78bfa } else { crimson.agent.ACCENT } }
+
+/// The identity line shown in the address field at rest: (icon, dark part, dimmed part, is it an agent).
+/// The site name is always visible; next to it the page's title, the rest of the address while loading, or a link's target while pointing at it.
+priv fn App.face(a: App) -> (crimson.icons.Icon, str, str, bool) {
+    if !a.hover.is_empty() {
+        let (head, site, rest) = url_parts(a.hover)
+        return (.Jump, if head == "https://" || head == "http://" { "" } else { head }, "$site$rest", false)
+    }
+    if a.addr.is_empty() { return (.Search, "", "Search or type an address", false) }
+    if a.addr == "crimson:settings" { return (.Settings, "Settings", "", false) }
+    let (head, site, rest) = url_parts(a.addr)
+    let icon: crimson.icons.Icon = if a.page.url.starts_with("https:") { .Lock } else if a.page.url.starts_with("http:") { .Warn } else { .File }
+    let lead = if !head.is_empty() && head != "https://" { "$head$site" } else { site }
+    if a.pause_box() is .Some(_) {
+        let who = a.agent.who.clone()
+        let say = if a.agent.paused { "$who paused" } else if a.agent.label.is_empty() || a.agent.glow(a.now) < 0.02 { "$who is in control" } else { "$who: ${a.agent.label}" }
+        return (icon, lead, "  ·  $say", true)
+    }
+    let title = std.text.join(crimson.text.words(a.page.input.doc.title), " ")
+    (icon, lead, if a.loading || title.is_empty() || a.addr != a.page.url || !a.page.url.starts_with("http") { rest } else { "  ·  $title" }, false)
+}
+
+/// Top bar: Crimson mark, navigation buttons, address field, window buttons.
+priv fn App.paint_top(a: App, mut c: crimson.paint.Canvas, mut f: crimson.font.Fonts) needs { crimson.font.Native } {
+    let k = a.look
+    let p = a.plan()
+    c.rect(0.0, 0.0, p.w, TOP, k.ground)
+    let calm = a.menu.open
+    let (mx, my) = p.button(6)
+    if !calm && p.button_at(a.mx, a.my) == 6 { c.round(mx - 17.0, my - 16.0, 34.0, 32.0, 9.0, k.over) }
+    a.icons.draw(mut c, .Mark, mx, my, k.accent)
+    a.button(mut c, 0, .Back, a.back.len() > 0, false)
+    a.button(mut c, 1, .Forward, a.fwd.len() > 0, false)
+    a.button(mut c, 2, if a.loading { .Stop } else { .Reload }, true, false)
+    a.button(mut c, 3, .Home, true, false)
+    let (fx, fw) = p.field()
+    let mid = TOP / 2.0
+    if a.editing {
+        c.round(fx, 6.0, fw, 32.0, 10.0, k.field_on)
+        c.ring(fx, 6.0, fw, 32.0, 10.0, 1.5, k.accent)
+        a.icons.draw(mut c, .Search, fx + 20.0, mid, k.soft)
+        let tx0 = fx + 38.0
+        c.set_clip(tx0.to_i32() - 2, 0, (fx + fw).to_i32() - 12, TOP.to_i32())
+        if a.addr.is_empty() { let _ = f.draw(mut c, tx0, mid + 5.0, crimson.font.UI, 14.5, 0.0, k.soft, "Search or type an address") }
+        let cx = f.width(crimson.font.UI, 14.5, 0.0, a.addr[..std.num.min(a.caret, a.addr.len())])
+        let tx = tx0 - std.num.max(cx - (fw - 56.0), 0.0)
+        let (s0, s1) = crimson.edit.span(a.addr, a.caret, a.mark)
+        if s0 < s1 { c.rect(tx + f.width(crimson.font.UI, 14.5, 0.0, a.addr[..s0]), mid - 11.0, f.width(crimson.font.UI, 14.5, 0.0, a.addr[s0..s1]), 22.0, k.tint) }
+        let _ = f.draw(mut c, tx, mid + 5.0, crimson.font.UI, 14.5, 0.0, k.strong, a.addr)
+        if !a.page.blink { c.rect(tx + cx, mid - 10.0, 2.0, 20.0, k.accent) }
+        c.reset_clip()
+    } else {
+        let (icon, lead, tail, by_agent) = a.face()
+        let tone = a.agent_tone()
+        let back = if by_agent { crimson.paint.mix(k.field, tone, 0.13) } else if !calm && p.in_field(a.mx, a.my) { k.menu } else { k.field }
+        c.round(fx, 6.0, fw, 32.0, 10.0, back)
+        let glow = if by_agent { a.agent.glow(a.now) } else { 0.0 }
+        if glow > 0.02 { c.ring(fx, 6.0, fw, 32.0, 10.0, 1.5, (((glow * 255.0).to_u32()) << 24) | (tone & 0xffffff)) }
+        // The icon and text are centered together; a tail that doesn't fit melts into the field's background
+        let room = fw - 28.0 - (if by_agent { 84.0 } else { 0.0 })
+        let all = 27.0 + f.width(crimson.font.UI, 14.0, 0.0, lead) + f.width(crimson.font.UI, 14.0, 0.0, tail)
+        let x = fx + 14.0 + std.num.max(room - all, 0.0) / 2.0
+        if by_agent { c.round(x + 5.0, mid - 4.0, 8.0, 8.0, 4.0, if a.agent.paused { k.soft } else { tone }) } else { a.icons.draw(mut c, icon, x + 9.0, mid, if icon == .Warn { 0xffb45309 } else { k.soft }) }
+        c.set_clip((x + 22.0).to_i32(), 0, (fx + 14.0 + room).to_i32(), TOP.to_i32())
+        let tx = x + 27.0
+        tx += f.draw(mut c, tx, mid + 5.0, crimson.font.UI, 14.0, 0.0, k.strong, lead)
+        let _ = f.draw(mut c, tx, mid + 5.0, crimson.font.UI, 14.0, 0.0, if by_agent && !a.agent.paused { tone } else { k.soft }, tail)
+        if all > room { c.gradient(fx + 14.0 + room - 26.0, 8.0, 26.0, 28.0, 0.0, back & 0xffffff, back, true) }
+        c.reset_clip()
+        if a.pause_box() is .Some(b) {
+            c.round(b.0, b.1, b.2, b.3, 8.0, crimson.agent.ACCENT)
+            let cap = if a.agent.paused { "Resume" } else { "Pause" }
+            let cw = f.width(crimson.font.UI, 12.5, 0.0, cap)
+            let _ = f.draw(mut c, b.0 + (b.2 - cw) / 2.0, b.1 + 16.5, crimson.font.UI, 12.5, 0.0, 0xffffffff, cap)
+        }
+    }
+    if !a.own { return }
+    // Window buttons: three nodes strung on a line as in the rail; close turns red under the pointer
+    let hit = if calm { 9 } else { p.knob_at(a.mx, a.my) }
+    c.rect(p.knob(0), mid - 1.0, p.knob(2) - p.knob(0), 2.0, k.split)
+    for i in 0..3 {
+        let m = p.knob(i)
+        let red = hit == i && i == 2
+        c.round(m - 14.0, mid - 14.0, 28.0, 28.0, 14.0, if red { 0xffe5484d } else if hit == i { k.over } else { k.field })
+        let ink = if red { 0xffffffff } else { k.ink }
+        if i == 0 { c.rect(m - 5.0, mid, 10.0, 1.0, ink) } else if i == 1 { c.ring(m - 5.0, mid - 5.0, 10.0, 10.0, 2.6, 1.2, ink) } else {
+            c.line(m - 4.3, mid - 4.3, m + 4.3, mid + 4.3, 1.3, ink)
+            c.line(m - 4.3, mid + 4.3, m + 4.3, mid - 4.3, 1.3, ink)
+        }
+    }
+}
+
+/// Around the card: loading line, right and bottom ground, round corners.
+priv fn App.paint_card(a: App, mut c: crimson.paint.Canvas) {
+    let k = a.look
+    let p = a.plan()
+    let (x0, y0, x1, y1) = p.card()
+    // While loading, a line advances along the card's top edge
+    let done: f32 = 0.0
+    if a.loading || a.page.left_css > 0 || a.page.left_pics > 0 {
+        let total = a.page.waits.len().to_f32() + 1.0
+        let part = if a.loading { 0.15 } else { 0.3 + 0.7 * (1.0 - a.page.left_pics.to_f32() / total) }
+        done = ((x1 - x0) * part).round()
+        c.rect(x0, y0, done, 2.0, k.accent)
+    }
+    c.rect(x1, TOP, p.w - x1, p.low - TOP, k.ground)
+    c.rect(x0, y1, x1 - x0, p.low - y1, k.ground)
+    // Corners: only the part of a ring of inner radius BEND that falls in the corner box; the card's thin edge on top
+    let r = crimson.shell.BEND
+    for q in 0..4 {
+        let cx = if q % 2 == 0 { x0 } else { x1 - r }
+        let cy = if q < 2 { y0 } else { y1 - r }
+        c.set_clip(cx.to_i32(), cy.to_i32(), (cx + r).to_i32(), (cy + r).to_i32())
+        c.ring(x0 - r, y0 - r, x1 - x0 + 2.0 * r, y1 - y0 + 2.0 * r, 2.0 * r, r, k.ground)
+        c.ring(x0, y0, x1 - x0, y1 - y0, r, 1.0, k.line)
+    }
+    c.reset_clip()
+    let from = std.num.max(x0 + r, x0 + done)
+    c.rect(from, y0, x1 - r - from, 1.0, k.line)
+    c.rect(x0 + r, y1 - 1.0, x1 - x0 - 2.0 * r, 1.0, k.line)
+    c.rect(x0, y0 + r, 1.0, y1 - y0 - 2.0 * r, k.line)
+    c.rect(x1 - 1.0, y0 + r, 1.0, y1 - y0 - 2.0 * r, k.line)
+}
+
+/// Tab rail: tab nodes strung along the line, the "+" node and the buttons at the bottom.
+priv fn App.paint_rail(a: App, mut c: crimson.paint.Canvas, mut f: crimson.font.Fonts) needs { crimson.font.Native } {
+    let k = a.look
+    let p = a.plan()
+    let n = a.tabs.len()
+    let vx = crimson.shell.VEIN
+    c.rect(0.0, TOP, p.rail, p.low - TOP, k.ground)
+    let (top, _) = p.list()
+    let over: u64 = 999
+    let shut = false
+    if !a.menu.open { if a.tab_at(a.mx, a.my) is .Some(q) {
+        over = q.0
+        shut = q.1
+    } }
+    let (py, ph) = a.tab_box(n)
+    let (fy, fh) = a.tab_box(0)
+    let (l, r) = (top.to_i32(), p.rail.to_i32())
+    // Backgrounds: in the wide rail the active tab rises to the surface; the one under the pointer gets slightly darker
+    c.set_clip(0, l, r, py.round().to_i32())
+    for i in 0..n {
+        let (y, h) = a.tab_box(i)
+        let on = i == a.cur
+        if (!on && i != over) || h < 14.0 || y + h <= top || y >= py { continue }
+        if p.wide { c.round(6.0, y + 2.0, p.rail - 12.0, h - 4.0, 9.0, if on { k.bar } else { k.over }) } else if !on { c.round(vx - 18.0, y + 2.0, 36.0, h - 4.0, 11.0, k.over) }
+    }
+    // Crimson: from the first tab to the "+" node
+    c.set_clip(0, l, r, (py + ph).round().to_i32())
+    let from = std.num.max(fy + fh / 2.0, top)
+    c.rect(vx - 1.0, from, 2.0, py + ph / 2.0 - from, k.split)
+    c.set_clip(0, l, r, py.round().to_i32())
+    for i in 0..n {
+        let (y, h) = a.tab_box(i)
+        let s = std.num.min(26.0, h - 10.0)
+        if s < 6.0 || y + h <= top || y >= py { continue }
+        let on = i == a.cur
+        let cy = (y + h / 2.0).round()
+        let (title, url, busy) = a.tab_info(i)
+        let (letter, color) = badge(url)
+        let home = url.is_empty() || url.starts_with("crimson:")
+        let back = if p.wide && on { k.bar } else if i == over && !on { k.over } else { k.ground }
+        let bend = s * 0.32
+        if on {
+            // Active node: an accent ring and a branch reaching to the page card
+            c.round(vx - s / 2.0 - 4.0, cy - s / 2.0 - 4.0, s + 8.0, s + 8.0, bend + 4.0, back)
+            c.ring(vx - s / 2.0 - 4.0, cy - s / 2.0 - 4.0, s + 8.0, s + 8.0, bend + 4.0, 2.0, k.accent)
+            if !p.wide { c.rect(vx + s / 2.0 + 4.0, cy - 1.0, p.rail - vx - s / 2.0 - 4.0, 2.0, k.accent) }
+        }
+        c.round(vx - s / 2.0, cy - s / 2.0, s, s, bend, back)
+        // The badge of a loading tab dims and an accent line wraps around it
+        let tone = if home { k.accent } else { color }
+        c.round(vx - s / 2.0, cy - s / 2.0, s, s, bend, if busy { (tone & 0xffffff) | 0x66000000 } else { tone })
+        if busy { c.ring(vx - s / 2.0, cy - s / 2.0, s, s, bend, 2.0, k.accent) }
+        if s >= 20.0 {
+            if home { a.icons.draw(mut c, .Mark, vx, cy, if a.prefs.dark { 0xff18181b } else { 0xffffffff }) } else {
+                let lw = f.width(crimson.font.UI_BOLD, 12.0, 0.0, letter)
+                let _ = f.draw(mut c, vx - lw / 2.0, cy + 4.5, crimson.font.UI_BOLD, 12.0, 0.0, 0xffffffff, letter)
+            }
+        }
+        // The tab the agent works in: a dot at the node's corner
+        if a.agent.on && a.agent.visible && a.agent.shown && (if on { a.id } else { a.tabs[i].id }) == a.agent_home {
+            c.round(vx + 4.0, cy + 4.0, 13.0, 13.0, 6.5, back)
+            c.round(vx + 6.0, cy + 6.0, 9.0, 9.0, 4.5, a.agent_tone())
+        }
+        if p.wide {
+            let cross = on || i == over
+            let end = p.rail - (if cross { 36.0 } else { 14.0 })
+            c.set_clip(44, std.num.max(y.to_i32(), l), end.to_i32(), std.num.min((y + h).to_i32(), py.round().to_i32()))
+            let used = f.draw(mut c, 44.0, cy + 4.5, crimson.font.UI, 13.0, 0.0, if on { k.strong } else { k.ink }, title)
+            if 44.0 + used > end { c.gradient(end - 20.0, y + 2.0, 20.0, h - 4.0, 0.0, back & 0xffffff, back, true) }
+            c.set_clip(0, l, r, py.round().to_i32())
+            if cross {
+                let cx = p.rail - 22.0
+                if i == over && shut { c.round(cx - 10.0, cy - 10.0, 20.0, 20.0, 10.0, if on { k.hot } else { k.split }) }
+                c.line(cx - 3.6, cy - 3.6, cx + 3.6, cy + 3.6, 1.5, k.ink)
+                c.line(cx - 3.6, cy + 3.6, cx + 3.6, cy - 3.6, 1.5, k.ink)
+            }
+        } else if on && i == over && s >= 20.0 {
+            // In the narrow rail the close button appears at the active node's corner
+            let (cx, ky) = (vx + 11.0, cy - 10.0)
+            c.round(cx - 9.0, ky - 9.0, 18.0, 18.0, 9.0, k.ground)
+            c.round(cx - 7.5, ky - 7.5, 15.0, 15.0, 7.5, if shut { 0xffe5484d } else { k.ink })
+            let ink = if shut { 0xffffffff } else { k.ground }
+            c.line(cx - 2.8, ky - 2.8, cx + 2.8, ky + 2.8, 1.4, ink)
+            c.line(cx - 2.8, ky + 2.8, cx + 2.8, ky - 2.8, 1.4, ink)
+        }
+    }
+    // "+" node: the end of the line
+    c.set_clip(0, l, r, (py + ph).round().to_i32())
+    let cy = (py + ph / 2.0).round()
+    if p.wide && over == n { c.round(6.0, py + 2.0, p.rail - 12.0, ph - 4.0, 9.0, k.over) }
+    c.round(vx - 13.0, cy - 13.0, 26.0, 26.0, 13.0, if over == n { k.over } else { k.ground })
+    c.ring(vx - 13.0, cy - 13.0, 26.0, 26.0, 13.0, 1.5, k.split)
+    c.line(vx - 5.0, cy, vx + 5.0, cy, 1.6, k.ink)
+    c.line(vx, cy - 5.0, vx, cy + 5.0, 1.6, k.ink)
+    if p.wide { let _ = f.draw(mut c, 44.0, cy + 4.5, crimson.font.UI, 13.0, 0.0, k.soft, "New tab") }
+    c.reset_clip()
+    a.button(mut c, 7, .Rail, true, false)
+    a.button(mut c, 4, .Tools, true, a.debug)
+    a.button(mut c, 5, .Settings, true, a.page.url == "crimson:settings")
+}
+
+/// Name of the rail element under the pointer and the top left corner of its label. In the wide rail tab titles are visible anyway.
+priv fn App.tip(a: App) -> Option<(str, f32, f32)> {
+    let p = a.plan()
+    if a.menu.open || a.mx >= p.rail || a.my < TOP || a.my >= p.low { return .None }
+    let b = p.button_at(a.mx, a.my)
+    if b != 9 {
+        let (bx, by) = p.button(b)
+        let text = match b { 4 => "Debug panel  F12", 5 => "Settings", _ => if p.wide { "Narrow rail  Ctrl+B" } else { "Wide rail  Ctrl+B" } }
+        return .Some(if p.wide { (text, std.num.max(bx - 60.0, 6.0), by - 48.0) } else { (text, p.rail + 2.0, by - 13.0) })
+    }
+    if p.wide { return .None }
+    let .Some(q) = a.tab_at(a.mx, a.my) else { return .None }
+    let (y, h) = a.tab_box(q.0)
+    .Some((if q.0 == a.tabs.len() { "New tab  Ctrl+T" } else if q.1 { "Close tab  Ctrl+W" } else { a.tab_info(q.0).0 }, p.rail + 2.0, y + h / 2.0 - 13.0))
+}
+
+priv fn App.paint_tip(a: App, mut c: crimson.paint.Canvas, mut f: crimson.font.Fonts) needs { crimson.font.Native } {
+    let .Some((text, x, y)) = a.tip() else { return }
+    let tw = std.num.min(f.width(crimson.font.UI, 12.5, 0.0, text), 340.0)
+    c.round(x, y, tw + 20.0, 26.0, 8.0, a.look.strong)
+    c.set_clip(x.to_i32(), y.to_i32(), (x + tw + 12.0).to_i32(), (y + 26.0).to_i32())
+    let _ = f.draw(mut c, x + 10.0, y + 17.5, crimson.font.UI, 12.5, 0.0, a.look.ground, text)
+    c.reset_clip()
+}
+
+priv fn App.draw(a: App, mut c: crimson.paint.Canvas, mut f: crimson.font.Fonts) needs { crimson.font.Native } {
+    let k = a.look
+    let p = a.plan()
+    let (x0, y0, x1, y1) = p.card()
+    // The page is painted only inside the card: nothing is painted in vain below the panel and the ground
+    let keep = c.limit
+    c.limit = crimson.paint.Clip { x0: std.num.max(keep.x0, x0.to_i32()), y0: std.num.max(keep.y0, y0.to_i32()), x1: std.num.min(keep.x1, x1.to_i32()), y1: std.num.min(keep.y1, y1.to_i32()) }
+    let from = TOP.to_u64() * c.w.to_u64()
+    if !a.page.ready && a.held.len() > 0 && a.held.len() == c.px.len() - from {
+        for i in 0..a.held.len() { c.px[from + i] = a.held[i] }
+    } else { a.page.paint(mut c, mut f, x0, y0, a.zoom) }
+    c.reset_clip()
+    if a.picked != crimson.dom.NONE {
+        let (bx, by, bw, bh) = crimson.debug.box_of(a.page, a.picked)
+        c.rect(bx * a.zoom + x0, (by - a.page.scroll) * a.zoom + y0, bw * a.zoom, bh * a.zoom, 0x553b82f6)
+    }
+    // Scroll bar: the channel in the page's color, the thumb translucent
+    let strip = crimson.shell.STRIP
+    c.rect(x1 - strip, y0, strip, y1 - y0, a.page_ground())
+    if a.page.out.height > a.view_h() {
+        let (ty, th) = a.thumb()
+        let hot = a.drag || (!a.menu.open && a.on_bar(a.mx, a.my) && a.my >= ty && a.my < ty + th)
+        let tw: f32 = if hot { 8.0 } else { 6.0 }
+        c.round(x1 - 2.0 - tw, ty, tw, th, tw / 2.0, if hot { 0xb0808089 } else { 0x70808089 })
+    }
+    c.limit = keep
+    c.reset_clip()
+    a.paint_card(mut c)
+    a.paint_top(mut c, mut f)
+    a.paint_rail(mut c, mut f)
+    if a.debug { a.panel.paint(mut c, mut f, crimson.debug.Skin.of(a.prefs.dark, a.prefs.raw(), a.look.accent), a.stats, a.times, a.page, a.reqs, a.picked, a.mx, a.my) }
+    a.paint_tip(mut c, mut f)
+    a.menu.paint(mut c, mut f, k, a.mx, a.my)
+    a.agent.paint(mut c, mut f, a.now, (x0, y0, x1, y1), a.agent_target())
+    // Without a system frame the window's border must be visible
+    if a.own { c.ring(0.0, 0.0, p.w, a.h.to_f32(), 0.0, 1.0, k.border) }
+}
+
+/// The agent's target element, in window pixels.
+priv fn App.agent_target(a: App) -> Option<(f32, f32, f32, f32)> {
+    if a.agent.node == crimson.dom.NONE { return .None }
+    let .Some(q) = crimson.agent.spot(a.page, a.agent.node) else { return .None }
+    let y = if q.4 { q.1 } else { q.1 - a.page.scroll }
+    let (x0, y0, _, _) = a.plan().card()
+    .Some((q.0 * a.zoom + x0, y * a.zoom + y0, q.2 * a.zoom, q.3 * a.zoom))
+}
+
+// ---------------------------------------------------------------- tabs
+
+/// Swaps the App fields with those at place `i`.
+priv fn App.trade(mut a: App, i: u64) {
+    let t = std.mem.replace(mut a.tabs[i], Tab {})
+    let out = Tab {
+        id: a.id, grow: t.grow, gen: a.gen, loading: a.loading, want_scroll: a.want_scroll, style_dirty: a.style_dirty, layout_dirty: a.layout_dirty,
+        started: a.started, times: a.times, nav_at: a.nav_at, seen: a.seen,
+        page: std.mem.replace(mut a.page, std.mem.replace(mut t.page, crimson.page.Page {})),
+        back: std.mem.replace(mut a.back, std.mem.replace(mut t.back, [])),
+        fwd: std.mem.replace(mut a.fwd, std.mem.replace(mut t.fwd, [])),
+        addr: std.mem.replace(mut a.addr, std.mem.replace(mut t.addr, "")),
+        anchor: std.mem.replace(mut a.anchor, std.mem.replace(mut t.anchor, "")),
+        reqs: std.mem.replace(mut a.reqs, std.mem.replace(mut t.reqs, [])),
+    }
+    a.id = t.id
+    a.gen = t.gen
+    a.loading = t.loading
+    a.want_scroll = t.want_scroll
+    a.style_dirty = t.style_dirty
+    a.layout_dirty = t.layout_dirty
+    a.started = t.started
+    a.times = t.times
+    a.nav_at = t.nav_at
+    a.seen = t.seen
+    a.tabs[i] = move out
+}
+
+/// Puts the active tab in its place and loads tab `i` (view state doesn't change).
+priv fn App.enter(mut a: App, i: u64) {
+    if i == a.cur { return }
+    let old = a.cur
+    a.trade(old)
+    a.trade(i)
+    a.cur = i
+}
+
+/// Changes the tab the user sees.
+priv fn App.select(mut a: App, i: u64) {
+    if i >= a.tabs.len() || i == a.cur { return }
+    if a.editing { a.addr = a.page.url.clone() }
+    a.page.rest()
+    a.enter(i)
+    a.shown()
+}
+
+/// Fits a tab that just came to the front to the window.
+priv fn App.shown(mut a: App) {
+    a.editing = false
+    a.hover = ""
+    a.drag = false
+    a.menu.open = false
+    a.picked = crimson.dom.NONE
+    a.panel.top = 0
+    a.panel.row = 0
+    a.hold = 0
+    a.down = false
+    a.last_layout = 0
+    a.reveal()
+    if a.page.ready {
+        a.started = 0
+        if a.seen.w != a.w || a.seen.h != a.h || a.seen.zoom != a.zoom || a.seen.debug != a.debug || a.seen.wide != a.plan().wide { a.style_dirty = true }
+        if a.font_gen != a.page.gen && a.page.font_ids.len() > 0 { a.layout_dirty = true }
+    }
+    a.dirty = true
+}
+
+/// Opens a tab; the start page if `url` is empty.
+priv fn App.open_tab(mut a: App, url: str, front: bool, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    if a.tabs.len() >= 60 { return }
+    a.seq += 1
+    let id = a.seq
+    a.dirty = true
+    let at = a.tabs.len()
+    a.tabs.push(Tab { id, grow: if a.prefs.motion && a.step_now > 0.0 { 0.0 } else { 1.0 } })
+    if front || url.is_empty() {
+        a.select(at)
+        if url.is_empty() {
+            a.addr = "crimson:start"
+            a.fresh = true
+        } else { a.go(url, true, jobs) }
+        return
+    }
+    let here = a.cur
+    let hover = a.hover.clone()
+    a.enter(at)
+    a.go(url, true, jobs)
+    a.enter(here)
+    a.hover = hover
+}
+
+/// Settings has its own single tab: if it is open, switches to it.
+priv fn App.settings(mut a: App, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    if a.page.url == "crimson:settings" { return }
+    for i in 0..a.tabs.len() { if i != a.cur && a.tabs[i].page.url == "crimson:settings" {
+        a.select(i)
+        return
+    } }
+    a.open_tab("crimson:settings", true, jobs)
+}
+
+priv fn App.close_tab(mut a: App, i: u64) {
+    if i >= a.tabs.len() { return }
+    let url = if i == a.cur { a.page.url.clone() } else { a.tabs[i].page.url.clone() }
+    if url.starts_with("http") { a.closed.push(url) }
+    if a.tabs.len() == 1 {
+        a.quit = true
+        return
+    }
+    a.gap = if a.prefs.motion { a.tab_box(i).1 } else { 0.0 }
+    a.gap_at = i
+    if i == a.cur { a.select(if i + 1 < a.tabs.len() { i + 1 } else { i - 1 }) }
+    let gone = a.tabs.remove(i) catch { _ => return }
+    if gone.page.live.js != 0 { a.dead.push(gone.page.live.js) }
+    crimson.film.leave(mut gone.page, mut a.reels)
+    if a.cur > i { a.cur -= 1 }
+    a.dirty = true
+}
+
+priv fn App.reopen(mut a: App, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let u = a.closed.pop() catch { _ => return }
+    a.open_tab(u, true, jobs)
+}
+
+/// (title, address, loading)
+priv fn App.tab_info(a: App, i: u64) -> (str, str, bool) {
+    let (title, url, addr, busy) = if i == a.cur { (a.page.input.doc.title.clone(), a.page.url.clone(), if a.editing { "" } else { a.addr.clone() }, a.loading) } else { (a.tabs[i].page.input.doc.title.clone(), a.tabs[i].page.url.clone(), a.tabs[i].addr.clone(), a.tabs[i].loading) }
+    if url.is_empty() { url = move addr }
+    if title.trim().is_empty() { title = if url.is_empty() || url.starts_with("crimson:") { "New tab" } else { url_parts(url).1 } }
+    (title, url, busy)
+}
+
+/// Advances the animation; true if one is running.
+priv fn App.animate(mut a: App) -> bool {
+    let p = a.plan()
+    let want = p.step(a.tabs.len())
+    let dt = (a.now - std.num.min(a.anim_at, a.now)).to_f32() / 1000000.0
+    a.anim_at = a.now
+    a.slide = std.num.min(a.slide, p.most(a.tabs.len()))
+    if a.step_now == 0.0 || !a.prefs.motion {
+        a.step_now = want
+        a.gap = 0.0
+        for i in 0..a.tabs.len() { a.tabs[i].grow = 1.0 }
+        return false
+    }
+    // Exponential approach: settles in about 130 ms
+    let q = 1.0 - std.f32.exp(-std.num.min(dt, 34.0) / 32.0)
+    let on = false
+    if std.f32.abs(want - a.step_now) > 0.4 {
+        a.step_now += (want - a.step_now) * q
+        on = true
+    } else { a.step_now = want }
+    if a.gap > 0.4 {
+        a.gap -= a.gap * q
+        on = true
+    } else { a.gap = 0.0 }
+    for i in 0..a.tabs.len() {
+        if a.tabs[i].grow >= 1.0 { continue }
+        a.tabs[i].grow += (1.0 - a.tabs[i].grow) * q
+        if a.tabs[i].grow > 0.996 { a.tabs[i].grow = 1.0 }
+        on = true
+    }
+    if on { a.dirty = true }
+    on
+}
+
+/// A tab's place in the rail: (top, height). If `i` is the number of tabs, the "+" node at the end of the list;
+/// when the tabs don't fit, "+" stays fixed at the bottom of the list and the tabs slide above it.
+priv fn App.tab_box(a: App, i: u64) -> (f32, f32) {
+    let p = a.plan()
+    let n = a.tabs.len()
+    let (top, low) = p.list()
+    let s = if a.step_now > 0.0 { a.step_now } else { p.step(n) }
+    let y = top - a.slide
+    for j in 0..std.num.min(i, n) { y += s * a.tabs[j].grow }
+    if i >= a.gap_at { y += a.gap }
+    if i >= n { (std.num.max(std.num.min(y, low - s), top), s) } else { (y, s * a.tabs[i].grow) }
+}
+
+/// Makes the active tab visible in the rail.
+priv fn App.reveal(mut a: App) {
+    let p = a.plan()
+    let n = a.tabs.len()
+    let (top, low) = p.list()
+    let s = p.step(n)
+    let room = low - top - s
+    let y = a.cur.to_f32() * s
+    if y < a.slide { a.slide = y } else if y + s > a.slide + room { a.slide = y + s - room }
+    a.slide = std.num.max(std.num.min(a.slide, p.most(n)), 0.0)
+}
+
+priv fn App.rim_at(a: App, x: f32, y: f32) -> u64 { a.plan().rim_at(x, y) }
+
+/// Place in the rail: (tab, is it the close button); the "+" node if equal to the number of tabs.
+/// In the narrow rail the close button is only at the active tab's corner: a click on another tab always switches.
+priv fn App.tab_at(a: App, x: f32, y: f32) -> Option<(u64, bool)> {
+    let p = a.plan()
+    let (top, low) = p.list()
+    if x < 0.0 || x >= p.rail || y < top || y >= low { return .None }
+    let n = a.tabs.len()
+    let (py, ph) = a.tab_box(n)
+    if y >= py { return if y < py + ph { .Some((n, false)) } else { .None } }
+    for i in 0..n {
+        let (t, h) = a.tab_box(i)
+        if y < t || y >= t + h { continue }
+        let mid = t + h / 2.0
+        return .Some((i, if p.wide { x >= p.rail - 34.0 && x < p.rail - 10.0 } else { i == a.cur && x >= 25.0 && x < 45.0 && y >= mid - 20.0 && y < mid - 1.0 }))
+    }
+    .None
+}
+
+/// A letter with a fixed color for a site: (letter, color).
+priv fn badge(url: str) -> (str, u32) {
+    if url.is_empty() || url.starts_with("crimson:") { return ("C", 0xffa3122a) }
+    let host = url_parts(url).1
+    if host.starts_with("www.") { host = "${host[4..]}" }
+    if host.is_empty() { return ("•", 0xff71717a) }
+    let colors: [u32; 8] = [0xff2563eb, 0xff0f766e, 0xffb45309, 0xff7c3aed, 0xffbe185d, 0xff15803d, 0xff0369a1, 0xff57534e]
+    let sum: u64 = 0
+    for i in 0..host.len() { sum = (sum * 31 + host.byte(i).to_u64()) % 1000003 }
+    let b = host.byte(0)
+    let letter = ""
+    std.text.push_scalar(mut letter, if b >= 'a' && b <= 'z' { b.to_u32() - 32 } else if b < 128 { b.to_u32() } else { 0x2022 })
+    (letter, colors[sum % 8])
+}
+
+/// The menu that opens from the Crimson mark.
+priv fn App.main_menu(mut a: App) {
+    let v: Vec<crimson.menu.Row> = []
+    let web = a.page.url.starts_with("http") || a.page.url.starts_with("file:")
+    v.push(crimson.menu.Row { act: .NewTab, label: "New tab    (Ctrl+T)" })
+    v.push(crimson.menu.Row { act: .Reopen, label: "Reopen closed tab    (Ctrl+Shift+T)", on: a.closed.len() > 0 })
+    v.push(crimson.menu.Row { act: .Line, label: "" })
+    v.push(crimson.menu.Row { act: .ZoomIn, label: "Zoom in    (Ctrl +)" })
+    v.push(crimson.menu.Row { act: .ZoomOut, label: "Zoom out    (Ctrl -)" })
+    v.push(crimson.menu.Row { act: .ZoomReset, label: "Actual size, now ${(a.zoom * 100.0).round().to_u32()}%    (Ctrl 0)" })
+    v.push(crimson.menu.Row { act: .Line, label: "" })
+    v.push(crimson.menu.Row { act: .Source, label: "View page source    (Ctrl+U)", on: web })
+    v.push(crimson.menu.Row { act: .Debug, label: if a.debug { "Close debug panel    (F12)" } else { "Debug panel    (F12)" } })
+    v.push(crimson.menu.Row { act: .Line, label: "" })
+    v.push(crimson.menu.Row { act: .Rail, label: if a.prefs.wide { "Narrow tab rail    (Ctrl+B)" } else { "Wide tab rail    (Ctrl+B)" } })
+    v.push(crimson.menu.Row { act: .Settings, label: "Settings" })
+    a.menu.rows = move v
+    a.menu.link = ""
+    a.menu.pic = ""
+    a.menu.node = crimson.dom.NONE
+    let (w, h) = (a.w.to_f32(), a.h.to_f32())
+    a.menu.show(6.0, TOP - 3.0, w, h)
+}
+
+/// Makes the tab rail narrow or wide; the choice is written to the settings.
+priv fn App.toggle_rail(mut a: App) {
+    a.prefs.wide = !a.prefs.wide
+    a.step_now = 0.0
+    a.held.clear()
+    a.style_dirty = true
+    a.save = true
+    a.dirty = true
+}
+
+priv fn App.tab_menu(mut a: App, i: u64, x: f32, y: f32) {
+    let v: Vec<crimson.menu.Row> = []
+    v.push(crimson.menu.Row { act: .NewTab, label: "New tab    (Ctrl+T)" })
+    v.push(crimson.menu.Row { act: .Reopen, label: "Reopen closed tab    (Ctrl+Shift+T)", on: a.closed.len() > 0 })
+    if i < a.tabs.len() {
+        v.push(crimson.menu.Row { act: .Line, label: "" })
+        v.push(crimson.menu.Row { act: .CloseTab, label: "Close tab    (Ctrl+W)" })
+        v.push(crimson.menu.Row { act: .CloseOthers, label: "Close other tabs", on: a.tabs.len() > 1 })
+    }
+    a.menu.rows = move v
+    a.menu.node = i.to_u32()
+    let (w, h) = (a.w.to_f32(), a.h.to_f32())
+    a.menu.show(x, y, w, h)
+}
+
+/// Opens a link: Ctrl or the middle button in the background, target=_blank in a new tab in front.
+priv fn App.follow(mut a: App, u: str, back: bool, blank: bool, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    if !a.openable(u) { return }
+    if back { a.open_tab(u, false, jobs) } else if blank { a.open_tab(u, true, jobs) } else { a.go(u, true, jobs) }
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(s)) catch { _ => () } }
+
+/// Has the page loaded completely?
+priv fn App.settled(a: App) -> bool {
+    !a.loading && a.page.ready && a.page.decoding == 0 && a.page.left_css == 0 && a.page.left_pics == 0 && !a.style_dirty && !a.layout_dirty && !(a.page.live.on && (a.page.live.phase < 4 || (a.page.live.nets > 0 && a.now < a.nav_at + 8_000_000_000)))
+}
+
+/// Neither a page is loading nor an agent working.
+priv fn App.quiet(a: App) -> bool {
+    if !a.page.live.job.is_empty() || !a.page.live.queue.is_empty() { return false }
+    if !a.asks.is_empty() || a.page.live.on && (a.page.live.phase < 4 || a.page.live.nets > 0) { return false }
+    if a.dirty || a.hold != 0 || a.panel.drag != 0 || !a.settled() || !a.agent.calls.is_empty() || a.agent.moving(a.now) { return false }
+    for i in 0..a.tabs.len() { if i != a.cur && (a.tabs[i].loading || a.tabs[i].page.left_css > 0 || a.tabs[i].page.left_pics > 0 || a.tabs[i].page.decoding > 0) { return false } }
+    true
+}
+
+/// Reads standard input and advances the current tool; false if the input closed.
+priv fn App.agent_step(mut a: App, mut f: crimson.font.Fonts, jobs: std.sync.Channel<crimson.net.Job>) -> bool needs { crimson.font.Native, crimson.sys.Libc, std.tasks.Tasks, std.sys.Clock, crimson.js.Engine, std.sys.Stdio } {
+    if !a.agent.on { return true }
+    let now = std.sys.Clock.now()
+    if crimson.sys.input_ready() {
+        let n = std.sys.Stdio.read_in(mut a.agent.input) catch { _ => return false }
+        if n == 0 { return false }
+        for r in a.agent.feed() { say(r) }
+    }
+    if a.agent.calls.is_empty() { return true }
+    if a.agent.paused {
+        a.finish("The user paused control. Wait until they resume it.", true)
+        return true
+    }
+    a.agent.active_at = now
+    if a.agent.stage != .Idle && a.id != a.agent_home {
+        a.finish("The user switched to another tab. Call read again.", true)
+        return true
+    }
+    a.agent_home = a.id
+    match a.agent.stage {
+        .Idle => a.agent_begin(mut f, now, jobs),
+        .Move => {
+            let t = a.agent.progress(now)
+            if a.agent.ts != a.agent.fs {
+                a.page.scroll = a.agent.scroll_at(t)
+                a.clamp()
+            }
+            a.dirty = true
+            if t >= 1.0 { a.agent_arrive(now, jobs) }
+        }
+        .Type => if now >= a.agent.since {
+            let v = a.agent.text.clone()
+            let at = a.agent.at
+            if at >= v.len() {
+                if a.agent.submit {
+                    let node = a.agent.node
+                    let form = crimson.form.owner(a.page.input.doc, node)
+                    let stop = form != crimson.dom.NONE && a.tell("submit", "$form", "", jobs)
+                    let r = if stop { crimson.form.Outcome.Changed } else { crimson.form.enter(a.page.input.doc, node) }
+                    if !a.outcome(r, jobs) { a.agent.note.push(" No form to submit was found.") }
+                }
+                a.settle(now)
+            } else {
+                // Letter by letter while visible; the step grows for long text so that the total stays below ~1.5 s
+                let e = if a.agent.visible { std.num.max(crimson.edit.next(v, at), v.floor_char_boundary(std.num.min(at + v.len() / 45, v.len()))) } else { v.len() }
+                a.type_field(0, v[at..e], false, false)
+                a.wrote(jobs)
+                a.agent.at = e
+                a.agent.since = now + 30_000_000
+                a.dirty = true
+            }
+        },
+        .Settle => if (now > a.agent.since + 120_000_000 && a.settled()) || now > a.agent.since + 20_000_000_000 {
+            let name = a.agent.calls[0].name.clone()
+            let out = a.agent.note.clone()
+            if name == "tabs" { out = a.tab_list() } else if name == "open" || name == "back" || name == "forward" { out = crimson.agent.outline(a.page, 0) } else { out.push("\nPage: ${a.page.url} | ${a.page.input.doc.title}") }
+            if !a.settled() { out.push("\n(The page didn't finish loading in 20 seconds.)") }
+            a.finish(out, false)
+        },
+    }
+    true
+}
+
+priv fn App.settle(mut a: App, now: u64) {
+    a.agent.stage = .Settle
+    a.agent.since = now
+    a.dirty = true
+}
+
+/// Answers and closes the current call.
+priv fn App.finish(mut a: App, text: str, failed: bool) needs { std.sys.Stdio } {
+    say(crimson.agent.said(a.agent.calls[0].id, text, failed))
+    a.agent_done()
+}
+
+priv fn App.agent_done(mut a: App) {
+    let _ = a.agent.calls.remove(0) catch { _ => return }
+    a.agent.stage = .Idle
+    a.agent.node = crimson.dom.NONE
+    a.agent.label = ""
+    a.dirty = true
+}
+
+/// Starts a new call: finds the target, scrolls if necessary and sends the cursor on its way.
+priv fn App.agent_begin(mut a: App, mut f: crimson.font.Fonts, now: u64, jobs: std.sync.Channel<crimson.net.Job>) needs { crimson.font.Native, std.tasks.Tasks, std.sys.Clock, crimson.js.Engine, std.sys.Stdio } {
+    let name = a.agent.calls[0].name.clone()
+    let args = a.agent.calls[0].args.clone()
+    a.agent.note = ""
+    a.agent.node = crimson.dom.NONE
+    a.menu.open = false
+    match name {
+        "read" => {
+            let from = crimson.agent.num_arg(args, "from") ?? 0.0
+            a.finish(crimson.agent.outline(a.page, std.num.max(from, 0.0).to_u64()), false)
+        }
+        "screenshot" => {
+            let c = crimson.paint.Canvas.new(a.w, a.h)
+            let shown = a.agent.shown
+            // The agent's cursor must not cover the page in the picture
+            a.agent.shown = false
+            a.stream(jobs)
+            a.draw(mut c, mut f)
+            a.agent.shown = shown
+            if png_of(c) is .Some(b) {
+                say(crimson.agent.picture(a.agent.calls[0].id, b))
+                a.agent_done()
+            } else { a.finish("Could not make the picture", true) }
+        }
+        "open" => {
+            let raw = crimson.agent.text_arg(args, "url")
+            let u = a.prefs.url(raw)
+            if raw.trim().is_empty() || !u.starts_with("http") {
+                a.finish("Only http and https addresses can be opened", true)
+                return
+            }
+            a.agent.label = "opening a page"
+            a.agent.shown = true
+            if a.agent.tx == 0.0 {
+                let (x0, y0, x1, y1) = a.plan().card()
+                a.agent.tx = x0 + (x1 - x0) * 0.5
+                a.agent.ty = y0 + (y1 - y0) * 0.4
+            }
+            a.go(u, true, jobs)
+            a.settle(now)
+        }
+        "tabs" => {
+            let act = crimson.agent.text_arg(args, "action")
+            let i = (crimson.agent.num_arg(args, "index") ?? -1.0).to_i64()
+            let ok = i >= 0 && i.to_u64() < a.tabs.len()
+            match act {
+                "" | "list" => a.finish(a.tab_list(), false),
+                "new" => {
+                    let raw = crimson.agent.text_arg(args, "url")
+                    let u = if raw.trim().is_empty() { "" } else { a.prefs.url(raw) }
+                    if !u.is_empty() && !u.starts_with("http") {
+                        a.finish("Only http and https addresses can be opened", true)
+                        return
+                    }
+                    a.open_tab(u, true, jobs)
+                    a.fresh = false
+                    a.agent_home = a.id
+                    a.agent.label = "opening a tab"
+                    a.settle(now)
+                }
+                "select" | "close" => {
+                    if !ok || (act == "close" && a.tabs.len() == 1) {
+                        a.finish(if ok { "The last tab can't be closed" } else { "No such tab; list them with tabs" }, true)
+                        return
+                    }
+                    if act == "select" { a.select(i.to_u64()) } else { a.close_tab(i.to_u64()) }
+                    a.agent_home = a.id
+                    a.agent.label = if act == "select" { "switching tabs" } else { "closing a tab" }
+                    a.settle(now)
+                }
+                _ => a.finish("action must be list, new, select or close", true),
+            }
+        }
+        "back" | "forward" => {
+            let some = if name == "back" { a.back.len() > 0 } else { a.fwd.len() > 0 }
+            if !some {
+                a.finish("No page to go to", true)
+                return
+            }
+            a.agent.label = if name == "back" { "going back" } else { "going forward" }
+            let (bx, by) = a.plan().button(if name == "back" { 0 } else { 1 })
+            a.agent.travel(bx, by, a.page.scroll, a.page.scroll, now)
+        }
+        _ => a.agent_aim(name, args, now),
+    }
+}
+
+priv fn App.tab_list(a: App) -> str {
+    let out = "Tabs:"
+    for i in 0..a.tabs.len() {
+        let (title, url, _) = a.tab_info(i)
+        out.push("\n$i${if i == a.cur { " (active)" } else { "" }}: $title | $url")
+    }
+    out
+}
+
+/// click, type, select, scroll: brings the target element into view and moves the cursor over it.
+priv fn App.agent_aim(mut a: App, name: str, args: str, now: u64) needs { std.sys.Stdio } {
+    let r = crimson.agent.text_arg(args, "ref")
+    let (x0, y0, x1, y1) = a.plan().card()
+    let from = a.page.scroll
+    let most = std.num.max(a.page.out.height - a.view_h(), 0.0)
+    if r.is_empty() {
+        if name == "scroll" {
+            let to = std.num.min(std.num.max(from + (crimson.agent.num_arg(args, "pages") ?? 1.0) * a.view_h() * 0.85, 0.0), most)
+            a.agent.label = if to < from { "scrolling up" } else { "scrolling down" }
+            a.agent.note = if to == from { "At the end of the page, nowhere to scroll." } else { "Scrolled: ${to.to_u32()} / ${most.to_u32()} pixels." }
+            a.agent.travel(x0 + (x1 - x0) * 0.62, y0 + (y1 - y0) * 0.5, from, to, now)
+            return
+        }
+        if name == "click" {
+            if crimson.agent.num_arg(args, "x") is .Some(x) { if crimson.agent.num_arg(args, "y") is .Some(y) {
+                if x < x0 || y < y0 || x >= x1 || y >= y1 {
+                    a.finish("The point is outside the page area", true)
+                    return
+                }
+                a.agent.label = "clicking"
+                a.agent.travel(x, y, from, from, now)
+                return
+            } }
+        }
+        a.finish("ref is required (get it with read)", true)
+        return
+    }
+    let .Some(n) = crimson.agent.node_of(a.page, r) else {
+        a.finish("This ref is no longer valid: the page changed. Call read again.", true)
+        return
+    }
+    if name == "type" {
+        if crimson.text.lower(a.page.input.doc.attr_or(n, "type", "")) == "password" {
+            a.finish("An agent can't type into a password field; the user must do it.", true)
+            return
+        }
+        if !crimson.form.typable(a.page.input.doc, n) {
+            a.finish("This element can't be typed into", true)
+            return
+        }
+    }
+    let .Some(q) = crimson.agent.spot(a.page, n) else {
+        a.finish("The element isn't visible right now (it may be in a closed menu)", true)
+        return
+    }
+    let vh = a.view_h()
+    let to = from
+    if !q.4 && (q.1 < from + vh * 0.12 || q.1 + q.3 > from + vh * 0.86) { to = std.num.min(std.num.max(q.1 + std.num.min(q.3, vh) / 2.0 - vh * 0.42, 0.0), most) }
+    let y = (if q.4 { q.1 } else { q.1 - to }) + std.num.min(q.3, vh) / 2.0
+    a.agent.node = n
+    let what = crimson.agent.name_of(a.page, n)
+    a.agent.label = match name { "click" => "clicking, $what", "type" => "typing", "select" => "selecting", _ => "looking" }
+    a.agent.note = match name { "click" => "Clicked: $what.", "type" => "Typed: $what.", "scroll" => "Element in view: $what.", _ => "" }
+    a.agent.travel((q.0 + std.num.min(q.2 / 2.0, 120.0)) * a.zoom + x0, y * a.zoom + y0, from, to, now)
+}
+
+/// The cursor reached the target: does the actual job.
+priv fn App.agent_arrive(mut a: App, now: u64, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine, std.sys.Stdio } {
+    let name = a.agent.calls[0].name.clone()
+    let args = a.agent.calls[0].args.clone()
+    let n = a.agent.node
+    a.anchor = ""
+    if name != "scroll" { a.agent.click_at = now }
+    match name {
+        "back" => a.history(true, jobs),
+        "forward" => a.history(false, jobs),
+        "type" => {
+            a.focus(n)
+            a.page.input.doc.set_attr(n, "value", "")
+            a.page.input.caret = 0
+            a.agent.text = crimson.agent.text_arg(args, "text")
+            if a.page.input.doc.nodes[n.to_u64()].tag != "textarea" { a.agent.text = a.agent.text.replace("\n", " ") }
+            a.agent.at = 0
+            a.agent.submit = crimson.agent.flag_arg(args, "submit")
+            a.agent.since = now + 120_000_000
+            a.agent.stage = .Type
+            return
+        }
+        "select" => {
+            let want = crimson.agent.text_arg(args, "option")
+            let v: Vec<u32> = []
+            if a.page.input.doc.nodes[n.to_u64()].tag == "select" { crimson.layout.options(a.page.input.doc, n, mut v) }
+            let hit = v.len()
+            for i in 0..v.len() { if hit == v.len() && a.page.input.doc.text_of(v[i]).trim() == want.trim() { hit = i } }
+            if hit == v.len() {
+                a.finish("No such option in the list: $want", true)
+                return
+            }
+            crimson.form.choose(mut a.page.input.doc, n, hit)
+            let _ = a.tell("change", "$n", "$hit", jobs)
+            a.style_dirty = true
+            a.agent.note = "Selected: $want."
+        }
+        "click" => if n == crimson.dom.NONE {
+            let (x, y) = a.agent.pos(1.0)
+            a.agent.note = "Clicked: ${x.to_i32()}, ${y.to_i32()}."
+            a.down_at = 0
+            a.mx = x
+            a.my = y
+            a.press(x, y, 1, false, jobs)
+            a.release(jobs)
+            // A list that opened at the point must not keep the agent and the user waiting
+            a.menu.open = false
+        } else if !a.agent_click(n, jobs) {
+            a.finish("Clicked, but nothing happened: ${crimson.agent.name_of(a.page, n)}. The element does nothing by itself.", true)
+            return
+        },
+        _ => {}
+    }
+    a.settle(now)
+}
+
+/// Does the element's own job: form action or link.
+priv fn App.agent_click(mut a: App, n: u32, jobs: std.sync.Channel<crimson.net.Job>) -> bool needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let live = a.page.live.js != 0
+    if live {
+        let (x0, y0, _, _) = a.plan().card()
+        let (x, y): (f32, f32) = if crimson.agent.spot(a.page, n) is .Some(q) { ((q.0 + q.2 / 2.0) * a.zoom + x0, (q.1 + q.3 / 2.0 - (if q.4 { 0.0 } else { a.page.scroll })) * a.zoom + y0) } else { (x0, y0) }
+        let _ = a.tell_mouse("down", n, x, y, jobs)
+        let _ = a.tell_mouse("up", n, x, y, jobs)
+        if a.tell_mouse("click", n, x, y, jobs) || a.loading { return true }
+    }
+    if a.page.input.doc.nodes[n.to_u64()].tag == "select" {
+        a.agent.note = "This is a list: use select to choose."
+        return true
+    }
+    a.default_click(n, false, jobs) || live
+}
+
+/// Turns the canvas into a PNG.
+priv fn png_of(c: crimson.paint.Canvas) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = Vec.with_capacity(c.px.len() * 4)
+    for p in c.px {
+        bytes.push(((p >> 16) & 255).to_u8())
+        bytes.push(((p >> 8) & 255).to_u8())
+        bytes.push((p & 255).to_u8())
+        bytes.push(255)
+    }
+    let b = image.png_encode(image.Image { w: c.w.to_u32(), h: c.h.to_u32(), pixels: move bytes }) catch { _ => return .None }
+    .Some(b)
+}
+
+priv fn App.type_in(mut a: App, sym: u64, text: str, shift: bool, ctrl: bool) { crimson.edit.key(mut a.addr, mut a.caret, mut a.mark, sym, text, shift, ctrl) }
+
+/// Types into the focused field on the page.
+priv fn App.type_field(mut a: App, sym: u64, text: str, shift: bool, ctrl: bool) {
+    let n = a.page.input.focus
+    let v = crimson.form.value(a.page.input.doc, n)
+    crimson.edit.key(mut v, mut a.page.input.caret, mut a.page.input.mark, sym, text, shift, ctrl)
+    a.page.input.doc.set_attr(n, "value", v)
+    a.layout_dirty = true
+}
+
+/// Reports a field changed by something other than the keyboard to the script.
+priv fn App.wrote(mut a: App, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let n = a.page.input.focus
+    if n == crimson.dom.NONE || a.page.live.js == 0 { return }
+    a.page.live.typed = true
+    let v = crimson.form.value(a.page.input.doc, n)
+    let _ = a.tell("input", "$n", v, jobs)
+}
+
+priv fn App.focus(mut a: App, n: u32) {
+    a.page.input.focus = n
+    a.page.input.caret = if n == crimson.dom.NONE { 0 } else { crimson.form.value(a.page.input.doc, n).len() }
+    a.page.input.mark = a.page.input.caret
+    a.editing = false
+    a.layout_dirty = true
+    a.dirty = true
+}
+
+/// Applies a form action; true if it did something.
+priv fn App.outcome(mut a: App, r: crimson.form.Outcome, jobs: std.sync.Channel<crimson.net.Job>) -> bool needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    match r {
+        .None => return false,
+        .Changed => { a.style_dirty = true }
+        .Focus { node } => a.focus(node),
+        .Pick { node } => {
+            let v: Vec<u32> = []
+            crimson.layout.options(a.page.input.doc, node, mut v)
+            let rows: Vec<crimson.menu.Row> = []
+            for i in 0..std.num.min(v.len(), 24) { rows.push(crimson.menu.Row { act: .Pick, label: std.text.join(crimson.text.words(a.page.input.doc.text_of(v[i])), " ") }) }
+            if rows.is_empty() { return true }
+            a.menu.rows = move rows
+            a.menu.node = node
+            let (x, y, w, h) = (a.mx, a.my, a.w.to_f32(), a.h.to_f32())
+            a.menu.show(x, y, w, h)
+        }
+        .Send { url, post, body } => {
+            a.post = post
+            a.body = "$body"
+            a.go(url, true, jobs)
+        }
+    }
+    true
+}
+
+priv fn App.zoom_by(mut a: App, z: f32) {
+    a.zoom = std.num.min(std.num.max(z, 0.5), 3.0)
+    a.style_dirty = true
+}
+
+priv fn key_name(sym: u64, text: str) -> str {
+    match sym {
+        0xff0d | 0xff8d => "Enter", 0xff1b => "Escape", 0xff09 | 0xfe20 => "Tab", 0xff08 => "Backspace", 0xffff => "Delete",
+        0xff51 => "ArrowLeft", 0xff52 => "ArrowUp", 0xff53 => "ArrowRight", 0xff54 => "ArrowDown", 0xff50 => "Home", 0xff57 => "End", 0xff55 => "PageUp", 0xff56 => "PageDown", _ => text.clone(),
+    }
+}
+
+/// A key goes to the page's scripts first; if not prevented it does its job.
+priv fn App.key(mut a: App, sym: u64, text: str, ctrl: bool, shift: bool, alt: bool, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let name = key_name(sym, text)
+    if a.page.live.js == 0 || a.editing || a.menu.open || ctrl || alt || name.is_empty() || (a.debug && a.panel.typing) {
+        a.key_page(sym, text, ctrl, shift, alt, jobs)
+        return
+    }
+    let tail = "\x1f$name\x1f${if shift { "2" } else { "0" }}"
+    let n = a.page.input.focus
+    let old = if n != crimson.dom.NONE { crimson.form.value(a.page.input.doc, n) } else { "" }
+    if !a.tell("key", "keydown$tail", "", jobs) && !a.loading {
+        if n != crimson.dom.NONE && name == "Enter" && a.page.input.doc.nodes[n.to_u64()].tag != "textarea" {
+            let form = crimson.form.owner(a.page.input.doc, n)
+            if a.page.live.typed { let _ = a.tell("change", "$n", "", jobs) }
+            a.page.live.typed = false
+            if form == crimson.dom.NONE || !a.tell("submit", "$form", "", jobs) { a.key_page(sym, text, ctrl, shift, alt, jobs) }
+        } else { a.key_page(sym, text, ctrl, shift, alt, jobs) }
+        if n != crimson.dom.NONE && a.page.input.focus == n && !a.loading {
+            let v = crimson.form.value(a.page.input.doc, n)
+            if v != old {
+                a.page.live.typed = true
+                let _ = a.tell("input", "$n", v, jobs)
+            }
+        }
+    }
+    if !a.loading { let _ = a.tell("key", "keyup$tail", "", jobs) }
+}
+
+priv fn App.key_page(mut a: App, sym: u64, text: str, ctrl: bool, shift: bool, alt: bool, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    a.anchor = ""
+    a.dirty = true
+    if a.menu.open {
+        a.menu.open = false
+        if sym == 0xff1b { return }
+    }
+    if a.debug && (a.panel.typing || ((sym == 0xff55 || sym == 0xff56) && a.my >= a.bottom())) && a.panel_key(sym, text, ctrl, shift) { return }
+    if ctrl {
+        match sym {
+            't' | 'T' => if shift { a.reopen(jobs) } else { a.open_tab("", true, jobs) },
+            'w' | 'W' | 0xffc1 => {
+                let i = a.cur
+                a.close_tab(i)
+            }
+            0xff09 | 0xfe20 | 0xff56 | 0xff55 => {
+                let n = a.tabs.len()
+                let prev = sym == 0xfe20 || sym == 0xff55 || (shift && sym == 0xff09)
+                let i = if prev { (a.cur + n - 1) % n } else { (a.cur + 1) % n }
+                a.select(i)
+            }
+            '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' => {
+                let i = sym - 49
+                a.select(i)
+            }
+            '9' => {
+                let i = a.tabs.len() - 1
+                a.select(i)
+            }
+            'l' | 'L' => a.edit(),
+            'b' | 'B' => a.toggle_rail(),
+            'r' | 'R' => a.reload(jobs),
+            'u' | 'U' => a.source(jobs),
+            'c' | 'C' => a.act(.Copy, jobs),
+            'x' | 'X' => a.act(.Cut, jobs),
+            'v' | 'V' => if a.editing || (a.debug && a.panel.typing) || a.page.input.focus != crimson.dom.NONE { a.act(.Paste, jobs) },
+            'a' | 'A' => a.act(.All, jobs),
+            'f' | 'F' => if a.debug {
+                a.panel.tab = .Net
+                a.panel.typing = true
+                a.editing = false
+            },
+            0xff51 | 0xff53 | 0xff50 | 0xff57 | 0xff08 | 0xffff => if a.editing { a.type_in(sym, "", shift, true) } else if a.page.input.focus != crimson.dom.NONE { a.type_field(sym, "", shift, true) } else if sym == 0xff50 { a.page.scroll = 0.0 } else if sym == 0xff57 {
+                a.page.scroll = a.page.out.height
+                a.clamp()
+            },
+            '+' | '=' | 0xffab => a.zoom_by(a.zoom * 1.1),
+            '-' | 0xffad => a.zoom_by(a.zoom / 1.1),
+            '0' | 0xffb0 => a.zoom_by(1.0),
+            _ => {}
+        }
+        return
+    }
+    if alt {
+        if sym == 0xff51 { a.history(true, jobs) }
+        if sym == 0xff53 { a.history(false, jobs) }
+        return
+    }
+    if sym == 0xffc9 {
+        a.set_debug(!a.debug)
+        return
+    }
+    if sym == 0xffc2 {
+        a.reload(jobs)
+        return
+    }
+    if a.editing {
+        if sym == 0xff0d || sym == 0xff8d {
+            let u = a.prefs.url(a.addr)
+            if !a.addr.trim().is_empty() { a.go(u, true, jobs) }
+        } else if sym == 0xff1b {
+            a.editing = false
+            a.addr = a.page.url.clone()
+        } else {
+            a.type_in(sym, text, shift, false)
+        }
+        return
+    }
+    if a.page.input.focus != crimson.dom.NONE {
+        let n = a.page.input.focus
+        match sym {
+            0xff1b => a.focus(crimson.dom.NONE),
+            0xff0d | 0xff8d => if a.page.input.doc.nodes[n.to_u64()].tag == "textarea" { a.type_field(0, "\n", false, false) } else {
+                let r = crimson.form.enter(a.page.input.doc, n)
+                let _ = a.outcome(r, jobs)
+            },
+            0xff09 | 0xfe20 => {
+                let to = crimson.form.next(a.page.input.doc, a.page.input.styles, n, shift || sym == 0xfe20)
+                a.focus(to)
+            }
+            _ => a.type_field(sym, text, shift, false),
+        }
+        return
+    }
+    let vh = a.view_h()
+    match sym {
+        0xff54 => { a.page.scroll += 50.0 }
+        0xff52 => { a.page.scroll -= 50.0 }
+        0xff56 => { a.page.scroll += vh * 0.9 }
+        0xff55 => { a.page.scroll -= vh * 0.9 }
+        ' ' => { a.page.scroll += if shift { 0.0 - vh * 0.9 } else { vh * 0.9 } }
+        0xff50 => { a.page.scroll = 0.0 }
+        0xff57 => { a.page.scroll = a.page.out.height }
+        0xff08 => a.history(true, jobs),
+        0xff1b => { a.page.pick = crimson.select.Pick {} }
+        _ => {}
+    }
+    a.clamp()
+}
+
+priv fn App.edit(mut a: App) {
+    if a.page.input.focus != crimson.dom.NONE { a.focus(crimson.dom.NONE) }
+    a.editing = true
+    // Addresses of built-in pages aren't shown
+    if a.addr.starts_with("crimson:") { a.addr = "" }
+    a.mark = 0
+    a.caret = a.addr.len()
+}
+
+priv fn App.reload(mut a: App, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    a.want_scroll = a.page.scroll
+    let u = a.page.url.clone()
+    a.go(u, false, jobs)
+}
+
+/// Abandons the load in progress: answers still to come count as an old generation.
+priv fn App.stop(mut a: App) {
+    a.seq += 1
+    a.gen = a.seq
+    a.loading = false
+    a.addr = a.page.url.clone()
+    a.page.left_css = 0
+    a.page.left_pics = 0
+}
+
+priv fn App.source(mut a: App, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    if a.page.url.starts_with("http") || a.page.url.starts_with("file:") { a.go("source:${a.page.url}", true, jobs) }
+}
+
+/// Builds the menu for the place that was clicked.
+priv fn App.open_menu(mut a: App, x: f32, y: f32) {
+    let v: Vec<crimson.menu.Row> = []
+    a.menu.link = ""
+    a.menu.pic = ""
+    a.menu.node = crimson.dom.NONE
+    if y < TOP {
+        if !a.plan().in_field(x, y) { return }
+        if !a.editing { a.edit() }
+        let some = !a.addr.is_empty()
+        v.push(crimson.menu.Row { act: .Cut, label: "Cut", on: some })
+        v.push(crimson.menu.Row { act: .Copy, label: "Copy", on: some })
+        v.push(crimson.menu.Row { act: .Paste, label: "Paste" })
+        v.push(crimson.menu.Row { act: .PasteGo, label: "Paste and go" })
+        v.push(crimson.menu.Row { act: .Line, label: "" })
+        v.push(crimson.menu.Row { act: .All, label: "Select all", on: some })
+    } else {
+        let (px, py) = a.spot(x, y)
+        let (node, pic) = a.page.node_at(px, py)
+        a.menu.node = node
+        a.menu.link = a.page.link_at(px, py) ?? ""
+        a.menu.pic = pic
+        if !a.menu.link.is_empty() {
+            v.push(crimson.menu.Row { act: .OpenLink, label: "Open link" })
+            v.push(crimson.menu.Row { act: .OpenTab, label: "Open in new tab    (Ctrl+click)", on: a.openable(a.menu.link) })
+            v.push(crimson.menu.Row { act: .CopyLink, label: "Copy link address" })
+            v.push(crimson.menu.Row { act: .Line, label: "" })
+        }
+        if !a.menu.pic.is_empty() {
+            v.push(crimson.menu.Row { act: .OpenPic, label: "Open image" })
+            v.push(crimson.menu.Row { act: .CopyPic, label: "Copy image address" })
+            v.push(crimson.menu.Row { act: .Line, label: "" })
+        }
+        let field = crimson.form.typable(a.page.input.doc, node)
+        if field {
+            if a.page.input.focus != node { a.focus(node) }
+            let some = a.page.input.mark != a.page.input.caret
+            v.push(crimson.menu.Row { act: .Cut, label: "Cut    (Ctrl+X)", on: some })
+            v.push(crimson.menu.Row { act: .Copy, label: "Copy    (Ctrl+C)", on: some })
+            v.push(crimson.menu.Row { act: .Paste, label: "Paste    (Ctrl+V)" })
+            v.push(crimson.menu.Row { act: .All, label: "Select all    (Ctrl+A)" })
+            v.push(crimson.menu.Row { act: .Line, label: "" })
+        } else if a.page.pick.some() {
+            v.push(crimson.menu.Row { act: .Copy, label: "Copy    (Ctrl+C)" })
+            v.push(crimson.menu.Row { act: .Line, label: "" })
+        }
+        let web = a.page.url.starts_with("http") || a.page.url.starts_with("file:")
+        v.push(crimson.menu.Row { act: .Back, label: "Back    (Alt+Left)", on: a.back.len() > 0 })
+        v.push(crimson.menu.Row { act: .Forward, label: "Forward    (Alt+Right)", on: a.fwd.len() > 0 })
+        v.push(crimson.menu.Row { act: .Reload, label: "Reload    (F5)" })
+        v.push(crimson.menu.Row { act: .Line, label: "" })
+        v.push(crimson.menu.Row { act: .CopyPage, label: "Copy page address", on: web })
+        v.push(crimson.menu.Row { act: .Source, label: "View page source    (Ctrl+U)", on: web })
+        v.push(crimson.menu.Row { act: .Inspect, label: "Inspect element" })
+        v.push(crimson.menu.Row { act: .Settings, label: "Settings" })
+        v.push(crimson.menu.Row { act: .Debug, label: if a.debug { "Close debug panel    (F12)" } else { "Debug panel    (F12)" } })
+    }
+    a.menu.rows = move v
+    let (w, h) = (a.w.to_f32(), a.h.to_f32())
+    a.menu.show(x, y, w, h)
+}
+
+/// Local files can be reached only from a local page: a site can't have a file on disk opened.
+priv fn App.openable(a: App, u: str) -> bool { u.starts_with("http") || (u.starts_with("file:") && a.page.url.starts_with("file:")) || (u.starts_with("crimson:") && a.page.url.starts_with("crimson:")) }
+
+priv fn App.act(mut a: App, act: crimson.menu.Act, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    match act {
+        .OpenLink => {
+            let u = a.menu.link.clone()
+            if a.openable(u) { a.go(u, true, jobs) }
+        }
+        .OpenPic => {
+            let u = a.menu.pic.clone()
+            if a.openable(u) { a.go(u, true, jobs) }
+        }
+        .OpenTab => {
+            let u = a.menu.link.clone()
+            a.follow(u, true, false, jobs)
+        }
+        .NewTab => a.open_tab("", true, jobs),
+        .Settings => a.settings(jobs),
+        .Reopen => a.reopen(jobs),
+        .ZoomIn => a.zoom_by(a.zoom * 1.1),
+        .ZoomOut => a.zoom_by(a.zoom / 1.1),
+        .ZoomReset => a.zoom_by(1.0),
+        .Rail => a.toggle_rail(),
+        .CloseTab => {
+            let i = a.menu.node.to_u64()
+            a.close_tab(i)
+        }
+        .CloseOthers => {
+            let i = a.menu.node.to_u64()
+            a.select(i)
+            while a.tabs.len() > 1 { a.close_tab(if a.cur == 0 { a.tabs.len() - 1 } else { 0 }) }
+        }
+        .CopyLink => { a.copy = a.menu.link.clone() }
+        .CopyPic => { a.copy = a.menu.pic.clone() }
+        .CopyPage => { a.copy = a.page.url.clone() }
+        .Back => a.history(true, jobs),
+        .Forward => a.history(false, jobs),
+        .Reload => a.reload(jobs),
+        .Source => a.source(jobs),
+        .Inspect => {
+            let n = a.menu.node
+            if !a.debug { a.set_debug(true) }
+            a.picked = n
+            a.panel.tab = .Element
+        }
+        .Debug => {
+            let on = !a.debug
+            a.set_debug(on)
+        }
+        .Copy => {
+            let t = a.chosen()
+            if !t.is_empty() { a.copy = t }
+        }
+        .Cut => {
+            let t = a.chosen()
+            if !t.is_empty() && (a.editing || a.page.input.focus != crimson.dom.NONE) {
+                a.copy = t
+                if a.editing { a.type_in(0xffff, "", false, false) } else { a.type_field(0xffff, "", false, false) }
+            }
+        }
+        .Paste => { a.paste = true }
+        .PasteGo => {
+            a.paste = true
+            a.paste_go = true
+        }
+        .All => if a.editing {
+            a.mark = 0
+            a.caret = a.addr.len()
+        } else if a.page.input.focus != crimson.dom.NONE {
+            a.page.input.mark = 0
+            a.page.input.caret = crimson.form.value(a.page.input.doc, a.page.input.focus).len()
+            a.layout_dirty = true
+        } else { a.page.pick = crimson.select.everything(a.page) }
+        .Line | .Pick => {}
+    }
+}
+
+/// The selection to copy: address field, form field or page.
+priv fn App.chosen(a: App) -> str {
+    if a.editing {
+        let (x, y) = crimson.edit.span(a.addr, a.caret, a.mark)
+        return "${a.addr[x..y]}"
+    }
+    let n = a.page.input.focus
+    if n != crimson.dom.NONE {
+        // A password doesn't go to the clipboard
+        if crimson.text.lower(a.page.input.doc.attr_or(n, "type", "")) == "password" { return "" }
+        let v = crimson.form.value(a.page.input.doc, n)
+        let (x, y) = crimson.edit.span(v, a.page.input.caret, a.page.input.mark)
+        return "${v[x..y]}"
+    }
+    crimson.select.text(a.page)
+}
+
+/// Types into the panel's search or command box; true if the key belongs to the panel.
+priv fn App.panel_key(mut a: App, sym: u64, text: str, ctrl: bool, shift: bool) -> bool {
+    if sym == 0xff1b {
+        a.panel.typing = false
+        return true
+    }
+    if sym == 0xffc9 || sym == 0xffc2 { return false }
+    if sym == 0xff55 || sym == 0xff56 {
+        // PgUp / PgDn
+        let w = a.w.to_f32()
+        let total = a.panel.total(a.page, a.reqs, a.picked, w)
+        a.panel.wheel(if sym == 0xff55 { -8 } else { 8 }, total)
+        return true
+    }
+    let move_ = (sym >= 0xff50 && sym <= 0xff57) || sym == 0xff08 || sym == 0xffff
+    if a.panel.tab == .Net {
+        if sym == 0xff52 || sym == 0xff54 {
+            a.panel.step(a.reqs, if sym == 0xff52 { -1 } else { 1 })
+            return true
+        }
+        if ctrl && (sym == 'a' || sym == 'A') {
+            a.panel.mark = 0
+            a.panel.caret = a.panel.query.len()
+            return true
+        }
+        if ctrl && !move_ { return false }
+        crimson.edit.key(mut a.panel.query, mut a.panel.caret, mut a.panel.mark, sym, text, shift, ctrl)
+        a.panel.top = 0
+        return true
+    }
+    if a.panel.tab == .Console {
+        if ctrl && (sym == 'l' || sym == 'L') {
+            a.page.console.clear()
+            return true
+        }
+        if ctrl && (sym == 'a' || sym == 'A') {
+            a.panel.cmd_mark = 0
+            a.panel.cmd_caret = a.panel.cmd.len()
+            return true
+        }
+        if ctrl && !move_ { return false }
+        if sym == 0xff0d || sym == 0xff8d {
+            let s = std.mem.replace(mut a.panel.cmd, "")
+            a.panel.cmd_caret = 0
+            a.panel.cmd_mark = 0
+            if s.trim().is_empty() { return true }
+            a.panel.past.push(s.clone())
+            a.panel.past_at = a.panel.past.len()
+            a.panel.tail = true
+            a.page.live.ask = s
+            if !a.page.live.on {
+                a.page.live.on = true
+                a.layout_dirty = true
+            }
+            return true
+        }
+        if sym == 0xff52 || sym == 0xff54 {
+            // Previous commands
+            let n = a.panel.past.len()
+            if sym == 0xff52 { if a.panel.past_at > 0 { a.panel.past_at -= 1 } } else { a.panel.past_at = std.num.min(a.panel.past_at + 1, n) }
+            a.panel.cmd = if a.panel.past_at < n { a.panel.past[a.panel.past_at].clone() } else { "" }
+            a.panel.cmd_caret = a.panel.cmd.len()
+            a.panel.cmd_mark = a.panel.cmd_caret
+            return true
+        }
+        crimson.edit.key(mut a.panel.cmd, mut a.panel.cmd_caret, mut a.panel.cmd_mark, sym, text, shift, ctrl)
+        return true
+    }
+    false
+}
+
+/// Finishes the waiting mouse jobs with text measurements.
+priv fn App.point_text(mut a: App, mut f: crimson.font.Fonts) needs { crimson.font.Native } {
+    if a.asks.is_empty() { return }
+    a.dirty = true
+    for q in std.mem.take(mut a.asks) {
+        let (x, y) = a.spot(q.x, q.y)
+        if q.kind <= 4 {
+            let .Some(p) = crimson.select.at_point(a.page, mut f, x, y) else { continue }
+            match q.kind {
+                1 => { a.page.pick = crimson.select.Pick { a: p, b: p } }
+                2 => { a.page.pick.b = p }
+                3 => { a.page.pick = crimson.select.pick_word(a.page, p) }
+                _ => { a.page.pick = crimson.select.pick_block(a.page, p) }
+            }
+        } else if q.kind == 7 || q.kind == 8 || q.kind == 10 {
+            let cx = f.width(crimson.font.UI, 14.5, 0.0, a.addr[..std.num.min(a.caret, a.addr.len())])
+            let (fx, fw) = a.plan().field()
+            let left = fx + 38.0 - std.num.max(cx - (fw - 56.0), 0.0)
+            let at = crimson.select.offset(mut f, crimson.font.UI, 14.5, 0.0, a.addr, q.x - left)
+            if q.kind == 10 {
+                let (b, e) = crimson.select.word(a.addr, at)
+                a.mark = b
+                a.caret = e
+            } else {
+                a.caret = at
+                if q.kind == 7 { a.mark = at }
+            }
+        } else {
+            let n = a.page.input.focus
+            if n == crimson.dom.NONE { continue }
+            let v = crimson.form.value(a.page.input.doc, n)
+            let secret = crimson.text.lower(a.page.input.doc.attr_or(n, "type", "")) == "password"
+            let at: u64 = 0
+            let near: f32 = 1000000.0
+            for i in 0..a.page.out.items.len() {
+                let t = a.page.out.items[i]
+                if t.node != n || t.kind != .Text { continue }
+                let yy = if t.fixed { y - a.page.scroll } else { y }
+                let d = if yy < t.y { t.y - yy } else if yy >= t.y + t.h { yy - t.y - t.h + 0.01 } else { 0.0 }
+                if d >= near { continue }
+                near = d
+                let k = crimson.select.offset(mut f, t.face, t.size, t.spacing, t.text, x - t.x)
+                at = if secret { k / 3 } else { t.px.to_u64() + k }
+            }
+            at = v.floor_char_boundary(std.num.min(at, v.len()))
+            if q.kind == 9 {
+                let (b, e): (u64, u64) = if secret { (0, v.len()) } else { crimson.select.word(v, at) }
+                a.page.input.mark = b
+                a.page.input.caret = e
+            } else {
+                a.page.input.caret = at
+                if q.kind == 5 { a.page.input.mark = at }
+            }
+            a.layout_dirty = true
+        }
+    }
+}
+
+/// Movement while the mouse is held: extends the selection and scrolls at the edge.
+priv fn App.stretch(mut a: App) {
+    let (x, y) = (a.mx, a.my)
+    if a.hold == 1 {
+        let (_, y0, _, y1) = a.plan().card()
+        if y < y0 + 6.0 { a.page.scroll -= 14.0 / a.zoom }
+        if y > y1 - 6.0 { a.page.scroll += 14.0 / a.zoom }
+        a.clamp()
+    }
+    a.asks.push(Ask { kind: match a.hold { 1 => 2, 2 => 6, _ => 8 }, x, y })
+}
+
+priv fn App.pasted(mut a: App, text: str, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let t = text.replace("\r", "").replace("\n", " ").trim().clone()
+    let go = a.paste_go
+    a.paste_go = false
+    a.dirty = true
+    if t.is_empty() { return }
+    if go {
+        a.go(a.prefs.url(t), true, jobs)
+    } else if a.debug && a.panel.typing { let _ = a.panel_key(0, t, false, false) } else if a.editing { a.type_in(0, t, false, false) } else if a.page.input.focus != crimson.dom.NONE {
+        a.type_field(0, t, false, false)
+        a.wrote(jobs)
+    }
+}
+
+/// Identity of the interface element under the pointer; 0 none. Moving inside the same element doesn't repaint.
+priv fn App.touch(a: App) -> u64 {
+    if a.menu.open { return 1 + (a.menu.at(a.mx, a.my) ?? 98) }
+    let p = a.plan()
+    if a.my < TOP {
+        let k = p.knob_at(a.mx, a.my)
+        if k != 9 { return 100 + k }
+        let b = p.button_at(a.mx, a.my)
+        if b != 9 { return 110 + b }
+        return if a.pause_hit(a.mx, a.my) { 121 } else if p.in_field(a.mx, a.my) { 120 } else { 0 }
+    }
+    if a.my >= p.low { return 0 }
+    if a.mx < p.rail {
+        if a.tab_at(a.mx, a.my) is .Some(q) { return 1000 + q.0 * 2 + (if q.1 { 1 } else { 0 }) }
+        let b = p.button_at(a.mx, a.my)
+        return if b != 9 { 110 + b } else { 0 }
+    }
+    if a.on_bar(a.mx, a.my) {
+        let (ty, th) = a.thumb()
+        return if a.my >= ty && a.my < ty + th { 131 } else { 130 }
+    }
+    0
+}
+
+priv fn App.press(mut a: App, x: f32, y: f32, button: u32, shift: bool, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    a.anchor = ""
+    a.dirty = true
+    if button == 1 && a.pause_hit(x, y) {
+        a.agent.paused = !a.agent.paused
+        a.agent.active_at = std.sys.Clock.now()
+        return
+    }
+    if a.menu.open {
+        let hit = a.menu.at(x, y)
+        a.menu.open = false
+        if button == 1 {
+            if hit is .Some(i) {
+                let act = a.menu.rows[i].act
+                if act == .Pick {
+                    crimson.form.choose(mut a.page.input.doc, a.menu.node, i)
+                    let sel = a.menu.node
+                    let _ = a.tell("change", "$sel", "$i", jobs)
+                    a.style_dirty = true
+                    return
+                }
+                a.act(act, jobs)
+            }
+            return
+        }
+    }
+    let rim = a.rim_at(x, y)
+    if button == 1 && rim != 99 {
+        a.wish = rim
+        return
+    }
+    let p = a.plan()
+    if y < TOP {
+        a.press_top(x, y, button, shift, jobs)
+        return
+    }
+    if x < p.rail && y < p.low {
+        a.press_rail(x, y, button, jobs)
+        return
+    }
+    if button == 1 {
+        let now = std.sys.Clock.now()
+        a.clicks = if now < a.down_at + 420_000_000 && std.f32.abs(x - a.down_x) < 5.0 && std.f32.abs(y - a.down_y) < 5.0 { a.clicks + 1 } else { 1 }
+        a.down_at = now
+        a.down_x = x
+        a.down_y = y
+        a.down_ctrl = a.ctrl
+    }
+    if a.debug && y >= a.bottom() {
+        let top = a.bottom()
+        let w = a.w.to_f32()
+        if a.editing {
+            a.editing = false
+            a.addr = a.page.url.clone()
+        }
+        let total = a.panel.total(a.page, a.reqs, a.picked, w)
+        match a.panel.press(x, y - top, w, button, a.reqs, total) {
+            .Close => a.set_debug(false),
+            .Copy { text } => { a.copy = text }
+            .Nothing => {}
+        }
+        return
+    }
+    if button == 1 { a.panel.typing = false }
+    let (px, py) = a.spot(x, y)
+    match button {
+        3 => if a.on_page(x, y) {
+            if !shift && a.page.live.js != 0 {
+                let (n, _) = a.page.node_at(px, py)
+                if n != 0 && a.tell_mouse("contextmenu", n, x, y, jobs) { return }
+            }
+            a.open_menu(x, y)
+        },
+        4 => {
+            if a.on_page(x, y) && a.wheel(x, y, 0.0 - 90.0, jobs) { return }
+            a.page.scroll -= 90.0 / a.zoom
+            a.clamp()
+        }
+        5 => {
+            if a.on_page(x, y) && a.wheel(x, y, 90.0, jobs) { return }
+            a.page.scroll += 90.0 / a.zoom
+            a.clamp()
+        }
+        8 => a.history(true, jobs),
+        9 => a.history(false, jobs),
+        2 => if a.on_page(x, y) {
+            if a.page.link_at(px, py) is .Some(u) { a.follow(u, true, false, jobs) }
+        },
+        1 => {
+            if a.editing {
+                a.editing = false
+                a.addr = a.page.url.clone()
+            }
+            if a.on_bar(x, y) {
+                // The thumb is dragged from where it was held, the empty channel from the thumb's middle
+                let (ty, th) = a.thumb()
+                a.grip = if y >= ty && y < ty + th { y - ty } else { th / 2.0 }
+                a.drag = true
+                a.drag_to(y)
+                return
+            }
+            // The ground below the card doesn't belong to the page
+            if !a.on_page(x, y) { return }
+            let (hit, _) = a.page.node_at(px, py)
+            let own = false
+            if hit != 0 {
+                a.pressed = true
+                own = a.tell_mouse("down", hit, x, y, jobs)
+            }
+            if hit != 0 && crimson.form.typable(a.page.input.doc, hit) {
+                a.page.pick = crimson.select.Pick {}
+                if a.page.input.focus != hit { a.focus(hit) }
+                a.asks.push(Ask { kind: if shift { 6 } else if a.clicks == 2 { 9 } else { 5 }, x, y })
+                if a.clicks > 2 {
+                    a.asks.clear()
+                    a.act(.All, jobs)
+                } else if a.clicks == 1 { a.hold = 2 }
+                return
+            }
+            if a.page.input.focus != crimson.dom.NONE { a.focus(crimson.dom.NONE) }
+            // A click counts on release; if it moves in between, text is selected
+            a.down = a.clicks == 1 || a.page.live.js != 0 || a.page.link_at(px, py) is .None
+            if a.clicks == 1 {
+                if shift && a.page.pick.a.node != crimson.dom.NONE {
+                    a.asks.push(Ask { kind: 2, x, y })
+                    a.down = false
+                } else {
+                    a.page.pick = crimson.select.Pick {}
+                    a.asks.push(Ask { kind: 1, x, y })
+                }
+                // If the page uses the press itself (dragging), no text is selected
+                if own { a.asks.clear() }
+                a.hold = if own { 4 } else { 1 }
+            } else { a.asks.push(Ask { kind: if a.clicks == 2 { 3 } else { 4 }, x, y }) }
+        }
+        _ => {}
+    }
+}
+
+/// A press on the top bar: window buttons, Crimson menu, navigation, address field; empty space moves the window.
+priv fn App.press_top(mut a: App, x: f32, y: f32, button: u32, shift: bool, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let p = a.plan()
+    let knob = p.knob_at(x, y)
+    if knob != 9 {
+        if button == 1 { if knob == 2 { a.quit = true } else { a.wish = 20 + knob } }
+        return
+    }
+    if button == 8 || button == 9 {
+        a.history(button == 8, jobs)
+        return
+    }
+    let field = p.in_field(x, y)
+    if button == 3 {
+        if field { a.open_menu(x, y) } else {
+            let n = a.tabs.len()
+            a.tab_menu(n, x, y)
+        }
+        return
+    }
+    if button != 1 { return }
+    let now = std.sys.Clock.now()
+    let again = now < a.down_at + 420_000_000 && std.f32.abs(x - a.down_x) < 5.0 && std.f32.abs(y - a.down_y) < 5.0
+    a.clicks = if again { a.clicks + 1 } else { 1 }
+    a.down_at = now
+    a.down_x = x
+    a.down_y = y
+    a.down_ctrl = a.ctrl
+    match p.button_at(x, y) {
+        0 => a.history(true, jobs),
+        1 => a.history(false, jobs),
+        2 => if a.loading { a.stop() } else { a.reload(jobs) },
+        3 => {
+            let u = if a.prefs.home.is_empty() { "crimson:start" } else { a.prefs.home.clone() }
+            a.go(u, true, jobs)
+        }
+        6 => a.main_menu(),
+        _ => if field {
+            if !a.editing { a.edit() } else {
+                a.asks.push(Ask { kind: if shift { 8 } else if a.clicks == 2 { 10 } else { 7 }, x, y })
+                if a.clicks > 2 { a.act(.All, jobs) }
+            }
+            a.hold = if a.clicks > 1 { 0 } else { 3 }
+        } else if a.own {
+            // Empty space: hold to move, double-click to maximize
+            a.wish = if again { 21 } else { 8 }
+        },
+    }
+}
+
+/// A press on the rail: select a tab, close it (corner button or middle button), open one with "+"; the wheel scrolls tabs that don't fit.
+priv fn App.press_rail(mut a: App, x: f32, y: f32, button: u32, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let p = a.plan()
+    let n = a.tabs.len()
+    if button == 4 || button == 5 {
+        a.slide = std.num.max(std.num.min(a.slide + (if button == 4 { -2.0 } else { 2.0 }) * p.step(n), p.most(n)), 0.0)
+        return
+    }
+    if button == 8 || button == 9 {
+        a.history(button == 8, jobs)
+        return
+    }
+    let got = a.tab_at(x, y)
+    if button == 3 {
+        a.tab_menu(if got is .Some(q) { q.0 } else { n }, x, y)
+        return
+    }
+    if button != 1 && button != 2 { return }
+    if got is .Some(q) {
+        if q.0 == n { a.open_tab("", true, jobs) } else if q.1 || button == 2 { a.close_tab(q.0) } else { a.select(q.0) }
+        return
+    }
+    if button != 1 { return }
+    match p.button_at(x, y) {
+        4 => {
+            let on = !a.debug
+            a.set_debug(on)
+        }
+        5 => a.settings(jobs),
+        7 => a.toggle_rail(),
+        _ => {}
+    }
+}
+
+/// The left button was released: if it didn't move, it is a click on the page.
+priv fn App.release(mut a: App, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    a.hold = 0
+    a.dirty = true
+    if a.panel.drag != 0 {
+        if a.panel.drag == 1 { a.style_dirty = true }
+        a.panel.drag = 0
+    }
+    if a.drag {
+        a.drag = false
+        return
+    }
+    if std.mem.replace(mut a.pressed, false) && a.page.live.js != 0 {
+        let (x, y) = (a.mx, a.my)
+        let (px, py) = a.spot(x, y)
+        let (n, _) = a.page.node_at(px, py)
+        let _ = a.tell_mouse("up", n, x, y, jobs)
+    }
+    if !std.mem.replace(mut a.down, false) { return }
+    if std.f32.abs(a.mx - a.down_x) > 4.0 || std.f32.abs(a.my - a.down_y) > 4.0 { return }
+    let (px, py) = a.spot(a.down_x, a.down_y)
+    let (hit, _) = a.page.node_at(px, py)
+    if hit == 0 { return }
+    let (x, y) = (a.down_x, a.down_y)
+    if a.page.live.js != 0 {
+        a.ctrl = a.down_ctrl
+        let stop = a.tell_mouse("click", hit, x, y, jobs)
+        if a.clicks == 2 { let _ = a.tell_mouse("dblclick", hit, x, y, jobs) }
+        a.ctrl = false
+        if stop || a.loading { return }
+    }
+    let ctrl = a.down_ctrl
+    let _ = a.default_click(hit, ctrl, jobs)
+}
+
+/// Start page and settings. A settings change is accepted only from the settings page itself.
+priv fn App.inner(mut a: App, url: str, push: bool, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    let same = a.page.url == "crimson:settings"
+    let keep = a.page.scroll
+    let set = url.starts_with("crimson:settings?") && same
+    if set {
+        let q = "${url["crimson:settings?".len()..]}"
+        let i = q.find("=") catch { _ => q.len() }
+        let v = ""
+        if i < q.len() { let part = "${q[i + 1..]}"
+            let raw = part.replace("+", " ")
+            std.url.decode_component(raw, mut v) catch { _ => () } }
+        if a.prefs.set(q[..i], v) { a.apply() }
+    } else if push && !a.page.url.is_empty() && !same {
+        a.back.push((a.page.url.clone(), a.page.scroll))
+        a.fwd.clear()
+    }
+    a.want_scroll = if set { keep } else { 0.0 }
+    a.internal(jobs)
+    if url.starts_with("crimson:settings") {
+        a.receive(crimson.net.Reply { gen: a.gen, what: .Page, key: 0, url: "crimson:settings", asked: "crimson:", kind: "text/html", body: std.bytes.of_str(a.prefs.page()) }, jobs)
+        a.addr = "crimson:settings"
+    }
+    a.editing = false
+    a.loading = false
+}
+
+/// Puts the settings into effect and has them saved.
+priv fn App.apply(mut a: App) {
+    a.look = a.prefs.look()
+    a.js = a.prefs.js
+    if a.own == a.prefs.system {
+        a.own = !a.prefs.system
+        a.wish = 22
+    }
+    a.step_now = 0.0
+    a.save = true
+    a.dirty = true
+}
+
+/// Built-in pages are answered without going to the network.
+priv fn App.internal(mut a: App, jobs: std.sync.Channel<crimson.net.Job>) needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine } {
+    a.seq += 1
+    a.gen = a.seq
+    a.addr = ""
+    a.reqs.clear()
+    a.nav_at = std.sys.Clock.now()
+    a.receive(crimson.net.Reply { gen: a.gen, what: .Page, key: 0, url: "crimson:start", asked: "crimson:", kind: "text/html", body: std.bytes.of_str(a.prefs.start()) }, jobs)
+}
+
+/// Settings file: $XDG_CONFIG_HOME/crimson/settings or ~/.config/crimson/settings
+priv fn prefs_dir() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if !base.is_empty() { return "$base/crimson" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { "" } else { "$home/.config/crimson" }
+}
+
+priv fn store(p: crimson.look.Prefs) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let dir = prefs_dir()
+    if dir.is_empty() { return }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/settings", p.save())?
+    } catch { _ => std.sys.Stdio.eprintln("crimson: could not save the settings: $dir") }
+}
+
+priv fn window_loop(mut a: App, jobs: std.sync.Channel<crimson.net.Job>, replies: std.sync.Channel<crimson.net.Reply>) -> u8 needs { crimson.font.Native, crimson.x11.X, crimson.sys.Libc, std.tasks.Tasks, std.sys.Clock, crimson.js.Engine, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.Unsafe } {
+    let .Some(win) = crimson.x11.Window.open(a.w.to_u32(), a.h.to_u32(), a.look.bar, a.own) else {
+        std.sys.Stdio.eprintln("crimson: could not connect to the display (is DISPLAY set?)")
+        return 2
+    }
+    defer win.close()
+    let f = crimson.font.Fonts.open()
+    let ua = crimson.style.ua_sheet()
+    let c = crimson.paint.Canvas.new(a.w, a.h)
+    let title = ""
+    let idle: u32 = 0
+    let seen_ready = false
+    let seen_tab: u64 = 0
+    loop {
+        let busy = false
+        let moved = false
+        while win.poll() is .Some(e) {
+            busy = true
+            match e {
+                .Close => return 0,
+                .Key { sym, text, ctrl, shift, alt } => a.key(sym, text, ctrl, shift, alt, jobs),
+                .Press { x, y, rx, ry, button, ctrl, shift } => {
+                    a.ctrl = ctrl
+                    a.mx = x.to_f32()
+                    a.my = y.to_f32()
+                    a.press(x.to_f32(), y.to_f32(), button, shift, jobs)
+                    a.ctrl = false
+                    if a.wish <= 8 {
+                        win.grab(a.wish, rx, ry)
+                        a.wish = 99
+                    }
+                }
+                .Release { button } => if button == 1 {
+                    a.release(jobs)
+                    moved = true
+                },
+                // Moves add up; the link is looked up once per frame
+                .Move { x, y } => {
+                    a.mx = x.to_f32()
+                    a.my = y.to_f32()
+                    moved = true
+                }
+                .Resize { w, h } => if w != a.w || h != a.h {
+                    a.w = std.num.max(w, 200)
+                    a.h = std.num.max(h, 120)
+                    a.sized_at = std.sys.Clock.now()
+                    a.step_now = 0.0
+                    a.held.clear()
+                    a.style_dirty = true
+                    a.dirty = true
+                },
+                .Paste { text } => a.pasted(text, jobs),
+                .Expose => { a.dirty = true }
+                .Other => {}
+            }
+        }
+        // When sizes come one after another the canvas is allocated only for the last one
+        if c.w != a.w || c.h != a.h { c = crimson.paint.Canvas.new(a.w, a.h) }
+        match std.mem.replace(mut a.wish, 99) {
+            20 => win.minimize(),
+            21 => win.toggle_max(),
+            22 => win.frame(!a.own),
+            _ => {}
+        }
+        if std.mem.replace(mut a.save, false) { store(a.prefs) }
+        if moved {
+            if a.drag {
+                let y = a.my
+                a.drag_to(y)
+            } else if a.panel.drag != 0 {
+                let (x, y, h) = (a.mx, a.my, a.h.to_f32())
+                a.panel.moved(x, y, h)
+                a.dirty = true
+            } else if a.hold != 0 {
+                if a.hold != 4 && std.f32.abs(a.mx - a.down_x) + std.f32.abs(a.my - a.down_y) > 3.0 { a.stretch() }
+                if a.pressed && a.page.live.js != 0 {
+                    let (x, y) = (a.mx, a.my)
+                    let (px, py) = a.spot(x, y)
+                    let (n, _) = a.page.node_at(px, py)
+                    let _ = a.tell_mouse("move", n, x, y, jobs)
+                }
+            } else {
+                let (px, py) = a.spot(a.mx, a.my)
+                let link = if a.on_page(a.mx, a.my) && !a.menu.open { a.page.link_at(px, py) ?? "" } else { "" }
+                if link.starts_with("javascript:") { link = "" }
+                // The interface is repainted only when the element under the pointer changes; the panel watches its own rows
+                let warm = a.touch()
+                if link != a.hover || warm != a.warm || (a.debug && a.my >= a.bottom() - 4.0) { a.dirty = true }
+                a.warm = warm
+                a.hover = link
+                if a.page.live.js != 0 && a.on_page(a.mx, a.my) && !a.menu.open {
+                    let (n, _) = a.page.node_at(px, py)
+                    let (x, y) = (a.mx, a.my)
+                    if n != 0 { let _ = a.tell_mouse("move", n, x, y, jobs) }
+                }
+            }
+        }
+        if !moved && a.hold == 1 && (a.my < a.plan().card().1 + 6.0 || a.my > a.plan().card().3 - 6.0) { a.stretch() }
+        // Scrolling or a new page also changes what is under the pointer
+        let sliding = a.page.scroll != a.slid
+        if sliding {
+            a.slid = a.page.scroll
+            a.slid_at = std.sys.Clock.now()
+            a.dirty = true
+        }
+        if moved || a.dirty || a.hover_late { a.hover_page() }
+        if moved || a.dirty { win.point(a.shape()) }
+        while replies.try_recv() is .Ok(r) {
+            busy = true
+            a.receive(r, jobs)
+        }
+        if a.quit { return 0 }
+        if a.addr == "crimson:start" && !a.editing {
+            a.internal(jobs)
+            a.loading = false
+            if a.fresh { a.edit() }
+            a.fresh = false
+        }
+        a.point_text(mut f)
+        let laid = a.last_layout
+        a.update(ua, mut f, jobs)
+        // If the layout changed it is painted first; waiting scripts continue in the next turn
+        if a.last_layout == laid || a.page.live.phase < 3 { if a.script(jobs) { busy = true } } else { busy = true }
+        a.now = std.sys.Clock.now()
+        if !a.agent_step(mut f, jobs) { return 0 }
+        a.update(ua, mut f, jobs)
+        if a.animate() {
+            busy = false
+            idle = 0
+        }
+        if a.glide(jobs) {
+            busy = false
+            idle = 0
+        }
+        if a.agent.moving(a.now) {
+            busy = false
+            idle = 0
+            a.dirty = true
+        }
+        if !a.copy.is_empty() {
+            win.set_clip_text(a.copy)
+            a.copy = ""
+        }
+        if a.paste {
+            a.paste = false
+            win.ask_paste()
+        }
+        // The caret blinks every half second and shows at once when a key is pressed
+        let writing = a.editing || a.page.input.focus != crimson.dom.NONE
+        if busy { a.blink_at = std.sys.Clock.now() }
+        let off = writing && ((std.sys.Clock.now() - a.blink_at) / 530_000_000) % 2 == 1
+        if off != a.page.blink {
+            a.page.blink = off
+            a.dirty = true
+        }
+        if a.debug && std.sys.Clock.now() > a.stats.at + 1_000_000_000 {
+            a.stats.sample(std.sys.Clock.now(), crimson.js.Engine.boxes())
+            a.dirty = true
+        }
+        let more: Vec<crimson.net.Job> = []
+        let (x0, y0, x1, y1) = a.plan().card()
+        let (zoom, clock) = (a.zoom, a.now)
+        let spot: Option<crimson.film.Spot> = if a.page.ready { crimson.film.step(mut a.page, clock, x0, y0, y1, x1 - crimson.shell.STRIP, zoom, mut more) } else { .None }
+        send_all(jobs, mut more)
+        if spot is .Some(r) { if !a.dirty && r.x1 > r.x0 && r.y1 > r.y0 {
+            // Only the video's area is repainted
+            c.limit = crimson.paint.Clip { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 }
+            c.reset_clip()
+            a.draw(mut c, mut f)
+            c.limit = crimson.paint.Clip { x0: 0, y0: 0, x1: 1000000, y1: 1000000 }
+            c.reset_clip()
+            win.show(c, spot)
+        } }
+        if !busy && a.page.film_live { idle = 0 }
+        if a.dirty {
+            a.dirty = false
+            a.stream(jobs)
+            let t0 = std.sys.Clock.now()
+            // Keep the old page on screen until the new one's styles arrive: no white flash
+            if a.page.ready { a.held.clear() } else if seen_ready && seen_tab == a.id && a.held.is_empty() {
+                let from = TOP.to_u64() * c.w.to_u64()
+                if c.px.len() > from { a.held = c.px.slice(from, c.px.len()) }
+            } else if seen_tab != a.id { a.held.clear() }
+            seen_ready = a.page.ready
+            seen_tab = a.id
+            a.draw(mut c, mut f)
+            a.times.draw = (std.sys.Clock.now() - t0).to_f32() / 1000000.0
+            win.show(c, .None)
+            let t = if a.page.input.doc.title.is_empty() { "Crimson" } else { "${a.page.input.doc.title} - Crimson" }
+            if t != title {
+                win.title(t)
+                title = t
+            }
+        }
+        // Poll rarely when idle: don't wake the processor
+        if idle == 40 { let _ = crimson.sys.Libc.trim(262144) }
+        idle = if busy { 0 } else { std.num.min(idle + 1, 1000) }
+        // If nothing is loading, sleep until an event comes: no processor use when idle
+        if !busy && idle > 60 && a.quiet() {
+            let ms: u64 = if writing { 130 } else { 500 }
+            if a.page.live.wake != 0 {
+                let t = std.sys.Clock.now()
+                ms = std.num.min(ms, if a.page.live.wake > t { (a.page.live.wake - t) / 1000000 + 1 } else { 0 })
+            }
+            if ms > 0 { win.rest(a.agent.on, ms.to_i32()) }
+            continue
+        }
+        // Wakes up as soon as the running script finishes
+        if !busy && crimson.live.busy(a.page) { let _ = crimson.js.Engine.wait(a.page.live.js, 8000) } else if !busy { std.tasks.sleep(std.time.millis(if idle > 60 { 25 } else { 8 })) catch { _ => return 0 } }
+    }
+}
+
+/// Remote control without a window: the same tools, no animation.
+priv fn headless(mut a: App, jobs: std.sync.Channel<crimson.net.Job>, replies: std.sync.Channel<crimson.net.Reply>) -> u8 needs { crimson.font.Native, crimson.sys.Libc, std.tasks.Tasks, std.sys.Clock, crimson.js.Engine, std.sys.Fs, std.sys.Stdio } {
+    let f = crimson.font.Fonts.open()
+    let ua = crimson.style.ua_sheet()
+    if a.addr == "crimson:start" {
+        a.internal(jobs)
+        a.loading = false
+    }
+    a.still = true
+    loop {
+        while replies.try_recv() is .Ok(r) { a.receive(r, jobs) }
+        a.update(ua, mut f, jobs)
+        let more = a.script(jobs)
+        let _ = a.glide(jobs)
+        a.now = std.sys.Clock.now()
+        if a.dirty {
+            a.dirty = false
+            a.stream(jobs)
+        }
+        if !a.agent_step(mut f, jobs) { return 0 }
+        if more { continue }
+        std.tasks.sleep(std.time.millis(if a.agent.calls.is_empty() { 15 } else { 4 })) catch { _ => return 0 }
+    }
+}
+
+/// Handles answers until the page settles (at most until `until`).
+priv fn App.calm(mut a: App, ua: crimson.css.Sheet, mut f: crimson.font.Fonts, trace: bool, tap: bool, until: u64, jobs: std.sync.Channel<crimson.net.Job>, replies: std.sync.Channel<crimson.net.Reply>) -> bool needs { crimson.font.Native, std.tasks.Tasks, std.sys.Clock, crimson.js.Engine, std.sys.Env } {
+    let settled: u64 = 0
+    a.still = true
+    // --click x,y: once loaded, clicks that point of the window (repeatable)
+    let taps: Vec<(f32, f32)> = []
+    let argv = std.os.args()
+    for i in 0..argv.len() { if tap && argv[i] == "--click" && i + 1 < argv.len() {
+        let q = argv[i + 1].split(",")
+        if q.len() == 2 { taps.push((crimson.text.parse_u32(q[0], 0).to_f32(), crimson.text.parse_u32(q[1], 0).to_f32())) }
+    } }
+    taps.reverse()
+    loop {
+        while replies.try_recv() is .Ok(r) { a.receive(r, jobs) }
+        a.page.input.trace = trace
+        a.page.input.probes = trace
+        a.update(ua, mut f, jobs)
+        let more = a.script(jobs)
+        a.stream(jobs)
+        let calm = !a.page.live.on || (a.page.live.phase >= 4 && a.page.live.nets == 0)
+        if !calm { settled = 0 } else if settled == 0 { settled = std.sys.Clock.now() }
+        let clips: Vec<crimson.net.Job> = []
+        let (x0, y0, x1, y1) = a.plan().card()
+        let (zoom, clock) = (a.zoom, std.sys.Clock.now())
+        if a.page.ready { let _ = crimson.film.step(mut a.page, clock, x0, y0, y1, x1 - crimson.shell.STRIP, zoom, mut clips) }
+        send_all(jobs, mut clips)
+        // After the scripts have loaded, give short timers a chance too
+        let done = !crimson.film.waiting(a.page) && calm && (!a.page.live.on || std.sys.Clock.now() > settled + 1_200_000_000) && !a.loading && a.page.decoding == 0 && a.page.ready && a.page.left_css == 0 && a.page.left_pics == 0 && !a.style_dirty && !a.layout_dirty
+        let _ = a.glide(jobs)
+        if done && taps.len() > 0 {
+            let (x, y) = taps.pop() catch { _ => return true }
+            a.mx = x
+            a.my = y
+            a.down_x = x
+            a.down_y = y
+            a.down = true
+            a.release(jobs)
+            settled = 0
+            continue
+        }
+        if done || std.sys.Clock.now() > until { return true }
+        if more { continue }
+        std.tasks.sleep(std.time.millis(5)) catch { _ => return false }
+    }
+}
+
+/// "12,34,5" -> numbers
+priv fn numbers(s: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for part in s.split(",") { out.push(crimson.text.parse_u32(part.trim(), 0).to_f32()) }
+    out
+}
+
+/// Picture rehearsals (with `--png`): --tabs=N adds N background tabs, --pointer=X,Y moves the pointer there,
+/// --press=X,Y[,button] presses and releases there, --agent shows the agent's cursor and state. True if input was given.
+priv fn App.rehearse(mut a: App, jobs: std.sync.Channel<crimson.net.Job>) -> bool needs { std.tasks.Tasks, std.sys.Clock, crimson.js.Engine, std.sys.Env } {
+    let any = false
+    let sites: [(str, str); 6] = [("https://en.wikipedia.org/wiki/Crimson", "Crimson - Wikipedia"), ("https://github.com/anomalyco/blood", "anomalyco/blood: The Blood language"), ("https://news.ycombinator.com/", "Hacker News"), ("https://developer.mozilla.org/", "MDN Web Docs"), ("https://example.com/", "Example Domain"), ("https://duckduckgo.com/", "DuckDuckGo")]
+    for x in std.os.args() {
+        if x.starts_with("--tabs=") {
+            for i in 0..crimson.text.parse_u32(x[7..], 0).to_u64() {
+                let t = Tab { id: 900 + i }
+                t.page.url = sites[i % 6].0.clone()
+                t.page.input.doc.title = sites[i % 6].1.clone()
+                t.loading = i == 2
+                a.tabs.push(move t)
+            }
+        } else if x.starts_with("--pointer=") || x.starts_with("--press=") {
+            let v = numbers(x[(if x.starts_with("--pointer=") { 10 } else { 8 })..])
+            if v.len() < 2 { continue }
+            a.mx = v[0]
+            a.my = v[1]
+            any = true
+            if x.starts_with("--press=") {
+                let button = if v.len() > 2 { v[2].to_u32() } else { 1 }
+                a.press(v[0], v[1], button, false, jobs)
+                if button == 1 { a.release(jobs) }
+            }
+        } else if x == "--agent" {
+            let (x0, y0, x1, y1) = a.plan().card()
+            a.agent.on = true
+            a.agent.setup()
+            a.agent.shown = true
+            a.agent.who = "Agent"
+            a.agent.label = "clicking, Add to cart"
+            a.agent.tx = x0 + (x1 - x0) * 0.42
+            a.agent.ty = y0 + (y1 - y0) * 0.45
+            a.agent.active_at = std.sys.Clock.now()
+            a.agent_home = a.id
+        } else if x == "--agent-paused" { a.agent.paused = true }
+    }
+    any
+}
+
+/// Without a screen: loads the page and writes a PNG.
+priv fn shoot(mut a: App, path: str, dump: bool, jobs: std.sync.Channel<crimson.net.Job>, replies: std.sync.Channel<crimson.net.Reply>) -> u8 needs { crimson.font.Native, std.tasks.Tasks, std.sys.Clock, crimson.js.Engine, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let f = crimson.font.Fonts.open()
+    let ua = crimson.style.ua_sheet()
+    let t0 = std.sys.Clock.now()
+    if a.addr == "crimson:start" { a.internal(jobs) }
+    let trace = dump && std.os.args().contains("--trace")
+    if !a.calm(ua, mut f, trace, true, t0 + 25_000_000_000, jobs, replies) { return 1 }
+    if a.rehearse(jobs) {
+        if a.addr == "crimson:start" && !a.editing { a.internal(jobs) }
+        if !a.calm(ua, mut f, trace, false, std.sys.Clock.now() + 15_000_000_000, jobs, replies) { return 1 }
+    }
+    a.now = std.sys.Clock.now()
+    let _ = a.animate()
+    let t1 = std.sys.Clock.now()
+    if a.debug { a.stats.sample(t1, crimson.js.Engine.boxes()) }
+    let c = crimson.paint.Canvas.new(a.w, a.h)
+    a.draw(mut c, mut f)
+    let t2 = std.sys.Clock.now()
+    if std.os.args().contains("--bench") {
+        // Measurement: paints the same frame 40 times (with a warm glyph cache)
+        let best: u64 = 1_000_000_000_000
+        let sum: u64 = 0
+        for _i in 0..40 {
+            let s = std.sys.Clock.now()
+            a.draw(mut c, mut f)
+            let e = std.sys.Clock.now() - s
+            best = std.num.min(best, e)
+            sum += e
+        }
+        std.sys.Stdio.eprintln("bench: full paint best ${best / 1000} us, average ${sum / 40000} us")
+    }
+    if dump {
+        for i in 0..a.page.out.items.len() {
+            let n = a.page.out.items[i].node.to_u64()
+            let tag = if n < a.page.input.doc.nodes.len() { a.page.input.doc.nodes[n].tag.clone() } else { "?" }
+            let q = a.page.out.items[i]
+            let k = match q.kind { .Rect => "box", .Border => "border", .Text => "text", .Image => "image", .Hit => "hit", .Bullet => "bullet", .Shadow => "shadow", _ => "other" }
+            std.sys.Stdio.eprintln("$k $tag #$n x=${q.x.to_i32()} y=${q.y.to_i32()} w=${q.w.to_i32()} h=${q.h.to_i32()} o=${(q.opacity * 100.0).to_i32()} clip=${q.clip} color=${q.color} ${q.text}${if k == "image" && n < a.page.input.styles.list.len() { a.page.input.styles.list[n].bg_image } else { "" }}")
+        }
+        if trace { for i in 0..a.page.input.styles.base_nodes {
+            let q = a.page.input.doc.nodes[i]
+            if !q.tag.is_empty() { std.sys.Stdio.eprintln("node $i ${q.tag} ${std.text.join(q.classes, ".")}") }
+        } }
+        for i in 0..a.page.console.len() { std.sys.Stdio.eprintln("console ${a.page.console[i].level} x${a.page.console[i].times} ${a.page.console[i].text}") }
+        for i in 0..a.reqs.len() { let kind = match a.reqs[i].what { .Page => "page", .Css => "css", .Pic => "image", .Font => "font", .Js => "js", .Xhr => "xhr", .Video => "video", _ => "?" }
+            std.sys.Stdio.eprintln("request $kind ${a.reqs[i].at} +${a.reqs[i].ms} ms ${a.reqs[i].size} bytes ${a.reqs[i].status} ${a.reqs[i].url}") }
+        std.sys.Stdio.eprintln("time first ${a.times.first} dcl ${(std.num.max(a.page.live.ready_at, a.nav_at) - a.nav_at) / 1000000} load ${(std.num.max(a.page.live.load_at, a.nav_at) - a.nav_at) / 1000000} complete ${a.times.full} style ${a.times.style.to_u32()} layout ${a.times.layout.to_u32()} script ${(a.page.live.spent / 1000000)} tur ${a.times.passes} stil-toplam ${a.times.style_sum.to_u32()} yerlesim-toplam ${a.times.layout_sum.to_u32()}")
+        for i in 0..a.page.out.clips.len() {
+            let q = a.page.out.clips[i]
+            std.sys.Stdio.eprintln("kirpma ${i + 1} x=${q.x.to_i32()} y=${q.y.to_i32()} w=${q.w.to_i32()} h=${q.h.to_i32()} ust=${q.parent}")
+        }
+    }
+    let .Some(png) = png_of(c) else { return 1 }
+    std.sys.Fs.write(path, png) catch { _ => return 1 }
+    std.sys.Stdio.eprintln("${a.page.url} | ${a.page.input.doc.title} | nodes ${a.page.input.doc.nodes.len()} items ${a.page.out.items.len()} height ${a.page.out.height.to_u32()} | load ${(t1 - t0) / 1_000_000} ms paint ${(t2 - t1) / 1_000_000} ms")
+    0
+}
+
+pub fn main() -> u8 {
+    let code: u8 = 0
+    provide { std.sys.Host, std.tasks.PoolTasks, crimson.sys.Libc } {
+        crimson.sys.setup()
+        // Cookies live only in memory: deleted when the window closes
+        let jar = std.sync.Shared.new_mutex<http.CookieJar>(http.CookieJar.new() catch { _ => return 3 })
+        defer std.sync.Shared.release_mutex<http.CookieJar>(move jar)
+        provide {
+            http.DnsLookup,
+            http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
+            crimson.old.Ssl, crimson.old.Fallback,
+            http.Client.Decompress(32 * 1024 * 1024),
+            http.Client.Cookies(jar),
+            crimson.font.Ft, crimson.x11.X, crimson.js.Engine, crimson.js.Prep, std.Unsafe,
+        } {
+            let args = std.os.args()
+            let shot = args.len() >= 2 && args[0] == "--png"
+            let remote = args.contains("--mcp")
+            let hidden = remote && args.contains("--headless")
+            let first = ""
+            for x in args { if first.is_empty() && !x.starts_with("--") { first = "$x" } }
+            if shot { first = if args.len() > 2 { args[2].clone() } else { "" } }
+            let url = if first.is_empty() { "crimson:start" } else { crimson.net.to_url(first) }
+            let a = App {}
+            a.icons = crimson.icons.Icons.open(20)
+            if !shot && !remote {
+                let dir = prefs_dir()
+                if !dir.is_empty() { a.prefs = crimson.look.Prefs.load(std.sys.Fs.read_text("$dir/settings") catch { _ => "" }) }
+                a.zoom = a.prefs.zoom.to_f32() / 100.0
+                a.look = a.prefs.look()
+            }
+            if args.contains("--dark") { a.prefs.dark = true }
+            // --set=name=value: a setting for this run only, without touching the settings file (e.g. --set=rail=1)
+            for x in args { if x.starts_with("--set=") {
+                let q = x[6..]
+                let i = q.find("=") catch { std.NotFound {} => continue }
+                let _ = a.prefs.set(q[..i], q[i + 1..])
+            } }
+            a.zoom = a.prefs.zoom.to_f32() / 100.0
+            a.look = a.prefs.look()
+            a.own = (!shot || args.contains("--frame")) && !a.prefs.system
+            a.js = a.prefs.js && !args.contains("--nojs")
+            if shot && args.len() > 4 {
+                a.w = crimson.text.parse_u32(args[3], 1180).to_i32()
+                a.h = crimson.text.parse_u32(args[4], 800).to_i32()
+            }
+            if remote {
+                a.agent.on = true
+                a.agent.visible = !hidden
+                a.agent.setup()
+            }
+            a.debug = shot && args.contains("--debug")
+            if args.contains("--perf") { a.panel.tab = .Speed }
+            let jobs = std.sync.Channel.new<crimson.net.Job>(0)
+            let replies = std.sync.Channel.new<crimson.net.Reply>(0)
+            scope {
+                let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                for _i in 0..WORKERS { crew.push(fork { worker(jobs, replies) }) }
+                if url == "crimson:start" { if !shot && !remote && !a.prefs.home.is_empty() { a.go(a.prefs.home.clone(), true, jobs) } else { a.addr = url } } else { a.go(url, true, jobs) }
+                code = if shot { shoot(mut a, args[1], args.contains("--dump"), jobs, replies) } else if hidden { headless(mut a, jobs, replies) } else { window_loop(mut a, jobs, replies) }
+                std.sync.Channel.close(jobs)
+                // Requests in progress must not delay closing
+                crew.drain_with { move t => std.tasks.Task.cancel(move t) }
+            }
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move replies)
+        }
+    }
+    code
+}
+
+test "parts of an address" {
+    let (h, s, r) = url_parts("https://a.com/b?c")
+    assert h == "https://" && s == "a.com" && r == "/b?c"
+    assert url_parts("https://a.com/").2 == "" && url_parts("abc").1 == "abc"
+}
+
+test "tabs: swapping state, switching and closing" {
+    let a = App {}
+    a.page.url = "https://a.com/"
+    a.page.scroll = 40.0
+    a.tabs.push(Tab { id: 7 })
+    a.tabs[1].page.url = "https://b.com/x"
+    a.select(1)
+    assert a.cur == 1 && a.id == 7 && a.page.url == "https://b.com/x" && a.tabs[0].page.url == "https://a.com/"
+    let (t, u, _) = a.tab_info(0)
+    assert t == "a.com" && u == "https://a.com/"
+    a.close_tab(1)
+    assert a.tabs.len() == 1 && a.cur == 0 && a.page.url == "https://a.com/" && a.page.scroll == 40.0 && a.closed.len() == 1
+    a.close_tab(0)
+    assert a.quit
+}
+
+test "finding places in the tab rail" {
+    let a = App {}
+    a.tabs.push(Tab {})
+    // Narrow rail: nodes 38 pixels apart, then "+"
+    assert a.tab_at(20.0, 60.0) is .Some(q) && q.0 == 0 && !q.1
+    assert a.tab_at(20.0, 100.0) is .Some(q) && q.0 == 1 && !q.1
+    assert a.tab_at(20.0, 140.0) is .Some(q) && q.0 == 2
+    assert a.tab_at(20.0, 180.0) is .None && a.tab_at(60.0, 60.0) is .None && a.tab_at(20.0, 20.0) is .None
+    // The close button only at the active tab's corner
+    assert a.tab_at(36.0, 56.0) is .Some(q) && q.0 == 0 && q.1
+    assert a.tab_at(36.0, 94.0) is .Some(q) && q.0 == 1 && !q.1
+    // Wide rail: close is at the right end of every row
+    a.prefs.wide = true
+    assert a.plan().wide && a.tab_at(190.0, 100.0) is .Some(q) && q.0 == 1 && q.1
+    assert a.tab_at(100.0, 100.0) is .Some(q) && q.0 == 1 && !q.1 && a.tab_at(220.0, 100.0) is .None
+}
+
+test "rail: tabs that don't fit slide, the active one stays visible" {
+    let a = App {}
+    for i in 0..39 { a.tabs.push(Tab { id: i + 1 }) }
+    let p = a.plan()
+    let (top, low) = p.list()
+    assert p.step(40) == crimson.shell.TIGHT && p.most(40) > 0.0
+    // "+" stays fixed at the bottom of the list
+    assert a.tab_box(40) == (low - 30.0, 30.0)
+    assert a.tab_at(20.0, low - 10.0) is .Some(q) && q.0 == 40
+    a.select(39)
+    let (y, h) = a.tab_box(39)
+    assert a.slide == p.most(40) && y >= top && y + h <= low - 30.0
+    a.select(0)
+    assert a.slide == 0.0 && a.tab_box(0).0 == top
+    assert a.tab_at(20.0, top + 5.0) is .Some(q) && q.0 == 0
+}
+
+test "page area: converting points, scroll bar and narrow window" {
+    let a = App {}
+    a.page.scroll = 100.0
+    assert a.spot(46.0, 44.0) == (0.0, 100.0) && a.spot(146.0, 144.0) == (100.0, 200.0)
+    a.zoom = 2.0
+    assert a.spot(146.0, 144.0) == (50.0, 150.0)
+    a.zoom = 1.0
+    assert a.on_page(50.0, 50.0) && !a.on_page(40.0, 50.0) && !a.on_page(50.0, 44.0) && !a.on_page(1165.0, 50.0) && !a.on_page(50.0, 795.0)
+    assert a.on_bar(1165.0, 50.0) && a.on_bar(1178.0, 400.0) && !a.on_bar(1150.0, 50.0) && !a.on_bar(1165.0, 20.0)
+    assert a.view_w() == 1116.0 && a.view_h() == 750.0
+    a.page.out.height = 1500.0
+    a.page.scroll = 0.0
+    assert a.thumb() == (47.0, 372.0)
+    a.page.scroll = 750.0
+    assert a.thumb().0 + a.thumb().1 == 791.0
+    // In a 700-pixel window 636 CSS pixels are left for the page even if the wide rail was asked for
+    a.w = 700
+    a.prefs.wide = true
+    assert a.view_w() == 636.0
+    a.debug = true
+    assert a.view_h() == 450.0
+}
+
+test "identity line: site, title, link target" {
+    let a = App {}
+    assert a.face().2 == "Search or type an address"
+    a.addr = "https://a.com/b"
+    a.page.url = "https://a.com/b"
+    a.page.input.doc.title = "  Title  here "
+    let (i, s, t, g) = a.face()
+    assert i == .Lock && s == "a.com" && t == "  ·  Title here" && !g
+    a.loading = true
+    assert a.face().2 == "/b"
+    a.loading = false
+    a.page.url = "http://a.com/b"
+    a.addr = "http://a.com/b"
+    assert a.face().0 == .Warn && a.face().1 == "http://a.com"
+    a.hover = "https://c.org/d"
+    assert a.face().0 == .Jump && a.face().2 == "c.org/d"
+}
+
+test "element under the pointer: moving inside the same one doesn't repaint" {
+    let a = App {}
+    a.own = true
+    a.mx = 66.0
+    a.my = 22.0
+    let back = a.touch()
+    a.mx = 72.0
+    assert back != 0 && a.touch() == back
+    a.mx = 102.0
+    assert a.touch() != back && a.touch() != 0
+    a.mx = 1155.0
+    assert a.touch() == 102
+    a.mx = 20.0
+    a.my = 60.0
+    let tab = a.touch()
+    a.my = 70.0
+    assert tab >= 1000 && a.touch() == tab
+    a.my = 100.0
+    assert a.touch() != tab
+    a.mx = 600.0
+    a.my = 400.0
+    assert a.touch() == 0
+}

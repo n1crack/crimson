@@ -1,0 +1,831 @@
+/// Life cycle of a page: collect resources, style, lay out, paint.
+namespace crimson.page
+
+pub struct Page {
+    url: str = ""
+    gen: u64 = 0
+    input: crimson.layout.Input = crimson.layout.Input {}
+    /// The element the pointer is on (:hover)
+    over: u32 = 0xffffffff
+    out: crimson.layout.Out = crimson.layout.Out {}
+    /// Style texts in document order; those not arrived stay empty
+    css: Vec<str> = []
+    css_urls: Vec<str> = []
+    /// Image address -> the keys waiting for it (node*2 + background)
+    waits: Map<str, Vec<u64>> = Map.new()
+    /// Address of a downloaded image -> its number
+    done: Map<str, u32> = Map.new()
+    left_css: u32 = 0
+    left_pics: u32 = 0
+    ready: bool = false
+    /// The caret is off at this moment
+    blink: bool = false
+    faces: Vec<crimson.css.FontFace> = []
+    /// System fonts can be used by name
+    system: bool = false
+    /// Downloaded font data: waits until the interface task opens it
+    font_data: Vec<(str, Vec<u8>)> = []
+    /// Font address -> face number (0: requested or couldn't be opened)
+    font_ids: Map<str, u32> = Map.new()
+    /// Non-ASCII letters used on the page
+    letters: Set<u32> = Set.new()
+    /// Number of images being decoded
+    decoding: u32 = 0
+    /// Text of an inline svg -> image
+    svgs: Map<str, u32> = Map.new()
+    scroll: f32 = 0.0
+    /// Selected text
+    pick: crimson.select.Pick = crimson.select.Pick {}
+    /// Console messages
+    console: Vec<crimson.debug.Line> = []
+    /// Scripts
+    live: crimson.live.Live = crimson.live.Live {}
+    /// Running CSS transitions
+    ease: crimson.ease.Ease = crimson.ease.Ease {}
+    /// Parsed style rules, and the text/measures they were parsed for
+    sheet: crimson.css.Sheet = crimson.css.Sheet {}
+    sheet_key: str = ""
+    css_ver: u64 = 0
+    films: Vec<crimson.film.Film> = []
+    /// Video node -> index in films
+    film_of: Map<u64, u64> = Map.new()
+    film_items: Vec<u64> = []
+    film_buf: Vec<u32> = []
+    /// A visible video was playing at the last step
+    film_live: bool = false
+}
+
+pub fn esc(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;") }
+
+pub fn error_html(url: str, msg: str) -> str {
+    "<title>Page couldn't be opened</title><style>body{font:15px sans-serif;margin:80px auto;max-width:560px;color:#333}h1{font-size:24px}code{color:#a00}</style><h1>Page couldn't be opened</h1><p>${esc(url)}</p><p><code>${esc(msg)}</code></p><p>Check the address and your internet connection, then try again (F5).</p>"
+}
+
+/// Is it, or an ancestor, explicitly hidden in the markup? (The style sheets haven't arrived yet.)
+priv fn tucked(d: crimson.dom.Doc, n: u32) -> bool {
+    let c = n
+    while c != crimson.dom.NONE {
+        if d.has(c, "hidden") || crimson.text.lower(d.attr_or(c, "style", "")).replace(" ", "").contains("display:none") { return true }
+        c = d.nodes[c.to_u64()].parent
+    }
+    false
+}
+
+/// Number of images requested without waiting for the layout
+const EARLY: u32 = 8
+
+/// Builds a page from an answer; requests for its resources go into `jobs`.
+pub fn build(r: crimson.net.Reply, js: bool, guard: bool, mut jobs: Vec<crimson.net.Job>) -> Page {
+    let p = Page { url: r.url.clone(), gen: r.gen }
+    p.live.guard = guard
+    let kind = crimson.text.lower(r.kind)
+    let html = if !r.error.is_empty() { error_html(r.url, r.error) } else if kind.starts_with("image/") { "<body style='margin:0'><img src=\"${esc(r.url)}\">" } else if kind.starts_with("text/plain") || kind.contains("json") || kind.contains("javascript") || kind.starts_with("text/css") { "<pre style='white-space:pre-wrap'>${esc(crimson.text.decode(r.body, kind))}</pre>" } else if kind.is_empty() || kind.contains("html") || kind.contains("xml") { crimson.text.decode(r.body, kind) } else { error_html(r.url, "This content type isn't supported yet: $kind") }
+    let d = crimson.html.parse(html)
+    d.base = p.url.clone()
+    p.input.quirks = !crimson.text.lower(html[..html.floor_char_boundary(std.num.min(html.len(), 600))]).contains("<!doctype") && p.url.starts_with("http")
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].tag == "base" {
+            if d.attr(i.to_u32(), "href") is .Some(h) {
+                let b = crimson.net.resolve(p.url, h)
+                if !b.is_empty() { d.base = b }
+            }
+            break
+        }
+    }
+    for i in 0..d.nodes.len() {
+        let n = i.to_u32()
+        match d.nodes[i].tag {
+            "style" => if media_ok(d, n) {
+                p.live.css_of.insert(n, p.css.len())
+                p.add_css(d.text_of(n))
+            },
+            "link" => {
+                let rel = crimson.text.lower(d.attr_or(n, "rel", ""))
+                if crimson.text.words(rel).contains("stylesheet") && !rel.contains("alternate") && media_ok(d, n) {
+                    p.want_css(crimson.net.resolve(d.base, d.attr_or(n, "href", "")), mut jobs)
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].tag.is_empty() && !(d.nodes[i].parent != crimson.dom.NONE && d.nodes[d.nodes[i].parent.to_u64()].tag == "script") { for ch in d.nodes[i].text.chars() {
+            let c: u32 = ch
+            if c >= 0x80 { let _ = p.letters.insert(c) }
+        } }
+    }
+    if js { crimson.live.collect(mut p, mut d, mut jobs) }
+    // Let the first images set off while the style sheets download; the number is limited because some may be hidden
+    if p.left_css > 0 {
+        let early: u32 = 0
+        for i in 0..d.nodes.len() {
+            if early >= EARLY { break }
+            let n = i.to_u32()
+            if d.nodes[i].tag != "img" || crimson.text.lower(d.attr_or(n, "loading", "")) == "lazy" || tucked(d, n) { continue }
+            let src = d.attr_or(n, "src", "")
+            if src.trim().is_empty() || src.starts_with("data:") || img_src(d, n) != src { continue }
+            let url = crimson.net.resolve(d.base, src)
+            if url.is_empty() || p.waits.contains(url) { continue }
+            p.want_pic(url, i * 2, mut jobs)
+            early += 1
+        }
+    }
+    p.input.doc = move d
+    p
+}
+
+/// Address of an image; for those loaded lazily by a script the real one is in data-*.
+pub fn img_src(d: crimson.dom.Doc, n: u32) -> str {
+    for name in ["data-original", "data-src", "data-lazy-src", "data-lazy"] {
+        if d.attr(n, name) is .Some(v) { if !v.trim().is_empty() && !v.starts_with("{") { return v } }
+    }
+    let src = d.attr_or(n, "src", "")
+    if src.is_empty() {
+        // srcset: the first candidate is enough
+        let set = crimson.text.words(d.attr_or(n, "srcset", d.attr_or(n, "data-srcset", "")))
+        if set.len() > 0 { src = "${set[0]}" }
+    }
+    src
+}
+
+/// The topmost point on the page of an element (or what is in it).
+pub fn Page.top_of(p: Page, n: u32) -> Option<f32> {
+    let best: f32 = 1000000.0
+    for i in 0..p.out.items.len() {
+        if p.out.items[i].fixed || p.out.items[i].y >= best { continue }
+        let k = p.out.items[i].node
+        while k != n && k.to_u64() < p.input.doc.nodes.len() { k = p.input.doc.nodes[k.to_u64()].parent }
+        if k == n { best = p.out.items[i].y }
+    }
+    if best < 1000000.0 { .Some(best) } else { p.out.tops.get_cloned(n) }
+}
+
+/// The point is outside one of the element's clip boxes: not visible there, not clickable.
+priv fn Page.cut(p: Page, clip: u32, x: f32, y: f32) -> bool {
+    let k = clip
+    while k != 0 && k.to_u64() <= p.out.clips.len() {
+        let b = p.out.clips[k.to_u64() - 1]
+        if x < b.x || y < b.y || x >= b.x + b.w || y >= b.y + b.h { return true }
+        k = b.parent
+    }
+    false
+}
+
+/// The topmost element at a point: (node, address of the image or "").
+pub fn Page.node_at(p: Page, x: f32, y: f32) -> (u32, str) {
+    let i = p.out.items.len()
+    while i > 0 {
+        i -= 1
+        let q = p.out.items[i]
+        let yy = if q.fixed { y - p.scroll } else { y }
+        if x < q.x || yy < q.y || x >= q.x + q.w || yy >= q.y + q.h || q.node.to_u64() >= p.input.doc.nodes.len() || p.cut(q.clip, x, yy) { continue }
+        let n = q.node
+        if n.to_u64() < p.input.styles.list.len() && p.input.styles.list[n.to_u64()].nohit { continue }
+        if p.input.doc.nodes[n.to_u64()].tag.is_empty() { n = p.input.doc.nodes[n.to_u64()].parent }
+        let pic = if p.input.doc.nodes[n.to_u64()].tag == "img" { crimson.net.resolve(p.input.doc.base, img_src(p.input.doc, n)) } else { "" }
+        return (n, pic)
+    }
+    (0, "")
+}
+
+priv fn media_ok(d: crimson.dom.Doc, n: u32) -> bool {
+    let m = crimson.text.lower(d.attr_or(n, "media", ""))
+    !m.contains("print") && !m.contains("dark")
+}
+
+pub fn Page.add_css(mut p: Page, move s: str) {
+    p.css_ver += 1
+    p.css.push(move s)
+    p.css_urls.push("")
+}
+
+/// An empty address or just "#..." resolves to the page itself: not requested as a resource.
+priv fn Page.own(p: Page, url: str) -> bool {
+    // A web page can't request files on disk
+    if url.is_empty() || (url.starts_with("file:") && !p.url.starts_with("file:")) { return true }
+    let a = url.find("#") catch { _ => url.len() }
+    let b = p.url.find("#") catch { _ => p.url.len() }
+    url[..a] == p.url[..b]
+}
+
+pub fn Page.want_css(mut p: Page, url: str, mut jobs: Vec<crimson.net.Job>) {
+    if p.own(url) || p.css.len() > 60 { return }
+    jobs.push(crimson.net.Job { gen: p.gen, what: .Css, key: p.css.len().to_u32(), url: "$url" })
+    p.css.push("")
+    p.css_urls.push("$url")
+    p.left_css += 1
+}
+
+priv fn Page.want_pic(mut p: Page, url: str, key: u64, mut jobs: Vec<crimson.net.Job>) {
+    if p.own(url) { return }
+    if !p.waits.contains(url) {
+        if p.waits.len() > 400 { return }
+        jobs.push(crimson.net.Job { gen: p.gen, what: .Pic, key: 0, url: "$url" })
+        p.left_pics += 1
+    }
+    p.waits.push_entry("$url", key)
+    if p.done.get_cloned(url) is .Some(k) { p.input.pic_of.insert(key, k) }
+}
+
+/// Handles the answer for a resource; true if the layout must be redone.
+pub fn Page.receive(mut p: Page, move r: crimson.net.Reply, mut jobs: Vec<crimson.net.Job>) -> bool {
+    if r.what == .Css {
+        if p.left_css > 0 { p.left_css -= 1 }
+        if r.error.is_empty() {
+            let text = rebase(crimson.text.decode(r.body, "text/css; charset=utf-8"), r.url)
+            p.css[r.key.to_u64()] = move text
+            p.css_ver += 1
+        }
+        return true
+    }
+    if r.what == .Font {
+        if p.left_pics > 0 { p.left_pics -= 1 }
+        if !r.error.is_empty() { return false }
+        p.font_data.push((r.asked.clone(), std.mem.replace(mut r.body, [])))
+        return true
+    }
+    if r.what == .Decode {
+        if p.decoding > 0 { p.decoding -= 1 }
+        let k = r.key.to_u64()
+        p.input.pics[k].busy = false
+        p.input.pics[k].broken = !r.error.is_empty()
+        p.input.pics[k].pw = r.pic.pw
+        p.input.pics[k].ph = r.pic.ph
+        p.input.pics[k].px = std.mem.replace(mut r.pic.px, [])
+        return false
+    }
+    if p.left_pics > 0 { p.left_pics -= 1 }
+    if !r.error.is_empty() { return false }
+    let k = p.input.pics.len().to_u32()
+    let url = r.asked.clone()
+    p.input.pics.push(move r.pic)
+    p.done.insert(url.clone(), k)
+    let keys = p.waits.get_cloned(url) ?? []
+    for x in keys { p.input.pic_of.insert(x, k) }
+    let _ = jobs
+    keys.len() > 0
+}
+
+/// Makes url(...) addresses absolute, relative to the style sheet.
+priv fn rebase(s: str, base: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    loop {
+        let a = std.text.find_from(s, "url(", i) catch { _ => { break } }
+        let e = a + 4
+        while e < s.len() && crimson.text.is_space(s.byte(e)) { e += 1 }
+        if e >= s.len() { break }
+        let q = s.byte(e)
+        let quoted = q == '"' || q == '\''
+        let z = if quoted { std.text.find_from(s, s[e..e + 1], e + 1) catch { _ => s.len() } } else { std.text.find_from(s, ")", e) catch { _ => s.len() } }
+        if z >= s.len() { break }
+        let raw = s[if quoted { e + 1 } else { e }..z].trim()
+        out.push(s[i..a])
+        let abs = if raw.starts_with("data:") || raw.starts_with("#") { "$raw" } else { crimson.net.resolve(base, raw) }
+        out.push("url(\"")
+        out.push(abs.replace("\"", "%22"))
+        out.push("\"")
+        i = if quoted { z + 1 } else { z }
+    }
+    out.push(s[i..])
+    out
+}
+
+/// Styles and lays out.
+pub fn Page.restyle(mut p: Page, ua: crimson.css.Sheet, vw: f32, vh: f32, mut jobs: Vec<crimson.net.Job>) {
+    crimson.style.unstyle(mut p.input.doc, p.input.styles.base_nodes)
+    let key = "${p.css_ver} $vw $vh ${p.system}"
+    if key != p.sheet_key {
+        let sheet = crimson.css.Sheet {}
+        let env = crimson.css.Env { width: vw.to_f64(), height: vh.to_f64() }
+        for i in 0..p.css.len() {
+            let imp: Vec<str> = []
+            sheet.add_css(p.css[i], env, mut imp)
+            for u in imp {
+                let full = crimson.net.resolve(if p.css_urls[i].is_empty() { p.input.doc.base } else { p.css_urls[i] }, u)
+                if !p.css_urls.contains(full) { p.want_css(full, mut jobs) }
+            }
+        }
+        if p.system {
+            let own: Vec<str> = []
+            for i in 0..sheet.faces.len() { if !own.contains(sheet.faces[i].family) { own.push(sheet.faces[i].family.clone()) } }
+            for x in move crimson.font.system_faces() { if !own.contains(x.family) { sheet.faces.push(move x) } }
+        }
+        p.sheet = move sheet
+        p.sheet_key = key
+        p.input.styles = crimson.style.Styles {}
+    }
+    p.input.vw = vw
+    p.input.vh = vh
+    let old = std.mem.replace(mut p.input.styles, crimson.style.Styles {})
+    p.input.styles = crimson.style.style_again(mut p.input.doc, ua, p.sheet, crimson.css.State { hover: p.over }, vw, vh, old)
+    // A script may have moved nodes: the image mapping is rebuilt at every styling
+    p.input.pic_of = Map.new()
+    p.film_of = Map.new()
+    let urls: Vec<str> = []
+    for u in p.waits.keys_view() { urls.push(u.clone()) }
+    p.waits = Map.new()
+    for u in move urls { p.waits.insert(move u, []) }
+    for i in 0..p.input.styles.list.len() {
+        if !p.input.styles.list[i].bg_image.is_empty() && p.input.styles.list[i].display != .None {
+            let u = crimson.net.resolve(p.input.doc.base, p.input.styles.list[i].bg_image)
+            let key = i * 2 + 1
+            p.want_pic(u, key, mut jobs)
+        }
+    }
+    p.faces = p.sheet.faces.clone()
+    // A page without scripts is styled once: don't keep the rules in memory
+    if p.live.js == 0 && !p.live.on && !p.sheet.has_hover {
+        p.sheet = crimson.css.Sheet {}
+        p.sheet_key = ""
+    }
+    p.want_fonts(mut jobs)
+    p.pictures(mut jobs)
+    p.vectors()
+}
+
+priv fn Page.in_use(p: Page, i: u64) -> bool {
+    if p.faces[i].ranges.is_empty() { return true }
+    for r in p.faces[i].ranges {
+        if r.0 < 0x7f && r.1 > 0x40 { return true }
+        for c in p.letters.items_view() { if c >= r.0 && c <= r.1 { return true } }
+    }
+    false
+}
+
+/// The faces of a family nearest to the requested weight and slant (unicode-range parts together).
+priv fn Page.nearest(p: Page, fam: str, weight: u32, italic: bool) -> Vec<u64> {
+    let best: u32 = 0xffffffff
+    let out: Vec<u64> = []
+    for i in 0..p.faces.len() {
+        if p.faces[i].family != fam { continue }
+        let (lo, hi) = (p.faces[i].weight, p.faces[i].weight_hi)
+        let gap: u32 = if weight < lo { lo - weight } else if weight > hi { weight - hi } else { 0 }
+        // At equal distance a light request goes to light, a bold one to bold
+        let far = gap * 4 + (if (weight > 500) == (lo > weight) { 0 } else { 1 }) + (if p.faces[i].italic != italic { 10000 } else { 0 })
+        if far < best {
+            best = far
+            out.clear()
+        }
+        if far == best { out.push(i) }
+    }
+    out
+}
+
+priv fn font_key(s: crimson.style.Style) -> u64 { (s.web.to_u64() << 32) | (s.weight.to_u64() << 1) | (if s.italic { 1 } else { 0 }) }
+
+/// Requests the web fonts used by visible text.
+priv fn Page.want_fonts(mut p: Page, mut jobs: Vec<crimson.net.Job>) {
+    let seen: Set<u64> = Set.new()
+    for i in 0..p.input.styles.list.len() {
+        if p.input.styles.list[i].web == 0 || p.input.styles.list[i].display == .None { continue }
+        if !seen.insert(font_key(p.input.styles.list[i])) { continue }
+        let fam = p.input.styles.fams[p.input.styles.list[i].web.to_u64() - 1].clone()
+        for k in p.nearest(fam, p.input.styles.list[i].weight, p.input.styles.list[i].italic) {
+            if !p.in_use(k) { continue }
+            if p.faces[k].url.starts_with(crimson.font.LOCAL) { continue }
+            let url = crimson.net.resolve(p.input.doc.base, p.faces[k].url)
+            if url.is_empty() || p.font_ids.contains(url) || p.font_ids.len() > 40 { continue }
+            jobs.push(crimson.net.Job { gen: p.gen, what: .Font, key: 0, url: url.clone() })
+            p.font_ids.insert(move url, 0)
+            p.left_pics += 1
+        }
+    }
+}
+
+/// Opens the downloaded fonts and writes the face numbers into the styles.
+pub fn Page.apply_fonts(mut p: Page, mut f: crimson.font.Fonts) needs { crimson.font.Native } {
+    let fresh = std.mem.replace(mut p.font_data, [])
+    for x in move fresh {
+        let (url, data) = move x
+        let id = f.add(move data)
+        p.font_ids.insert(url, id)
+    }
+    if p.faces.is_empty() { return }
+    let made: Map<u64, u32> = Map.new()
+    for i in 0..p.input.styles.list.len() {
+        if p.input.styles.list[i].web == 0 || p.input.styles.list[i].display == .None { continue }
+        let key = font_key(p.input.styles.list[i])
+        let id: u32 = 0
+        if made.get_cloned(key) is .Some(old) { id = old } else {
+            let fam = p.input.styles.fams[p.input.styles.list[i].web.to_u64() - 1].clone()
+            let ids: Vec<u32> = []
+            for k in p.nearest(fam, p.input.styles.list[i].weight, p.input.styles.list[i].italic) {
+                let url = p.faces[k].url.clone()
+                let own = url.starts_with(crimson.font.LOCAL)
+                if !own { url = crimson.net.resolve(p.input.doc.base, url) }
+                let q = p.font_ids.get_cloned(url) ?? 0
+                if own && q == 0 {
+                    q = f.add_file(url[crimson.font.LOCAL.len()..])
+                    p.font_ids.insert(url, q)
+                }
+                if q != 0 && !ids.contains(q) { ids.push(q) }
+            }
+            if ids.len() > 0 {
+                id = ids[0]
+                let rest: Vec<u32> = []
+                for k in 1..ids.len() { rest.push(ids[k]) }
+                rest.push(crimson.font.local_face(p.input.styles.list[i]))
+                f.link(id, move rest)
+            }
+            made.insert(key, id)
+        }
+        p.input.styles.list[i].face = id
+    }
+}
+
+/// Requests visible (not display:none) images; those in hidden sliders aren't downloaded.
+priv fn Page.pictures(mut p: Page, mut jobs: Vec<crimson.net.Job>) {
+    for i in 0..p.input.styles.base_nodes {
+        let tag = p.input.doc.nodes[i].tag
+        if (tag != "img" && tag != "video") || p.input.styles.list[i].display == .None { continue }
+        let src = if tag == "img" { img_src(p.input.doc, i.to_u32()) } else { p.input.doc.attr_or(i.to_u32(), "poster", "") }
+        if !src.is_empty() { p.want_pic(crimson.net.resolve(p.input.doc.base, src), i * 2, mut jobs) }
+        if tag == "video" { crimson.film.bind(mut p, i) }
+    }
+}
+
+/// Turns inline svg elements into images; the same drawing is stored once.
+priv fn Page.vectors(mut p: Page) {
+    for i in 0..p.input.styles.base_nodes {
+        if p.input.doc.nodes[i].tag != "svg" || p.input.styles.list[i].display == .None { continue }
+        let s = crimson.vector.markup(p.input.doc, p.input.styles, i.to_u32())
+        let k: u32 = 0
+        if p.svgs.get_cloned(s) is .Some(old) { k = old } else {
+            let (w, h) = crimson.vector.size(p.input.doc, i.to_u32())
+            k = p.input.pics.len().to_u32()
+            p.input.pics.push(crimson.paint.Pic { w: std.num.max(w.to_u32(), 1), h: std.num.max(h.to_u32(), 1), data: std.bytes.of_str(s), svg: true })
+            p.svgs.insert(s, k)
+        }
+        p.input.pic_of.insert(i * 2, k)
+    }
+}
+
+/// Has images near the screen decoded and drops the pixels of distant ones.
+pub fn Page.stream(mut p: Page, vh: f32, zoom: f32, mut jobs: Vec<crimson.net.Job>) {
+    let n = p.input.pics.len()
+    let tw: Vec<f32> = Vec.filled(n, 0.0)
+    let th: Vec<f32> = Vec.filled(n, 0.0)
+    let keep: Vec<bool> = Vec.filled(n, false)
+    for i in 0..p.out.items.len() {
+        if p.out.items[i].kind != .Image { continue }
+        let k = p.out.items[i].pic.to_u64()
+        let y = p.out.items[i].y - (if p.out.items[i].fixed { 0.0 } else { p.scroll })
+        let b = y + p.out.items[i].h
+        if k >= n || b < 0.0 - 2.5 * vh || y > 3.5 * vh { continue }
+        keep[k] = true
+        if b < 0.0 - 0.75 * vh || y > 1.75 * vh { continue }
+        let iw = std.num.max(p.input.pics[k].w, 1).to_f32()
+        let ih = std.num.max(p.input.pics[k].h, 1).to_f32()
+        let sx = p.out.items[i].w / iw
+        let sy = p.out.items[i].h / ih
+        let (gx, gy) = match p.out.items[i].fit {
+            0 => (sx, sy),
+            1 => (std.num.min(sx, sy), std.num.min(sx, sy)),
+            2 => (std.num.max(sx, sy), std.num.max(sx, sy)),
+            _ => {
+                // Explicit background-size: a side that isn't given follows from the ratio
+                let a: f32 = p.out.items[i].bw[0] / iw
+                let b: f32 = p.out.items[i].bw[1] / ih
+                let one: f32 = if a <= 0.0 && b <= 0.0 { 1.0 } else { 0.0 }
+                (if a > 0.0 { a } else { b + one }, if b > 0.0 { b } else { a + one })
+            }
+        }
+        tw[k] = std.num.max(tw[k], iw * gx * zoom)
+        th[k] = std.num.max(th[k], ih * gy * zoom)
+    }
+    for k in 0..n {
+        if p.input.pics[k].busy || p.input.pics[k].broken { continue }
+        if !keep[k] {
+            if !p.input.pics[k].px.is_empty() { p.input.pics[k].px = [] }
+            continue
+        }
+        if tw[k] < 0.5 || th[k] < 0.5 || p.input.pics[k].data.is_empty() { continue }
+        let w = std.num.min(tw[k].ceil().to_u32(), 3000)
+        let h = std.num.min(th[k].ceil().to_u32(), 3000)
+        if !p.input.pics[k].svg {
+            w = std.num.min(w, p.input.pics[k].w)
+            h = std.num.min(h, p.input.pics[k].h)
+        }
+        // For a small enlargement what we have is enough: no constant decoding while zooming
+        if !p.input.pics[k].px.is_empty() && p.input.pics[k].pw * 5 >= w * 4 && p.input.pics[k].ph * 5 >= h * 4 && (!p.input.pics[k].svg || p.input.pics[k].pw >= w) { continue }
+        p.input.pics[k].busy = true
+        p.decoding += 1
+        jobs.push(crimson.net.Job { gen: p.gen, what: .Decode, key: k.to_u32(), url: "", data: p.input.pics[k].data.clone(), svg: p.input.pics[k].svg, w, h })
+    }
+}
+
+/// A page going to the background: drops decoded pixels, compressed data stays.
+pub fn Page.rest(mut p: Page) { for i in 0..p.input.pics.len() { if !p.input.pics[i].data.is_empty() { p.input.pics[i].px = [] } } }
+
+/// Puts the data of closed faces back into the page so that they can be opened again.
+pub fn Page.keep_fonts(mut p: Page, move data: Vec<Vec<u8>>) {
+    let urls: Vec<str> = []
+    for u in p.font_ids.keys_view() { urls.push(u.clone()) }
+    for u in urls {
+        let id = (p.font_ids.get_cloned(u) ?? 0).to_u64()
+        if id < crimson.font.WEB || id - crimson.font.WEB >= data.len() { continue }
+        let bytes = std.mem.replace(mut data[id - crimson.font.WEB], [])
+        p.font_ids.insert(u.clone(), 0)
+        if !bytes.is_empty() { p.font_data.push((u.clone(), move bytes)) }
+    }
+}
+
+pub fn Page.relayout(mut p: Page, mut f: crimson.font.Fonts) needs { crimson.font.Native } {
+    if p.live.on { p.input.trace = true }
+    p.out = crimson.layout.run(p.input, mut f)
+    if p.live.on { crimson.live.measure(mut p) }
+    crimson.film.index(mut p)
+    p.ready = true
+}
+
+/// The pointer came over `n`: true if the page's looks will change.
+pub fn Page.hover(mut p: Page, at: u32) -> bool {
+    let n = at
+    while n != crimson.dom.NONE && (n.to_u64() >= p.input.styles.base_nodes || p.input.doc.nodes[n.to_u64()].tag.is_empty()) {
+        if n.to_u64() >= p.input.doc.nodes.len() { n = crimson.dom.NONE } else { n = p.input.doc.nodes[n.to_u64()].parent }
+    }
+    if n == p.over { return false }
+    let old = std.mem.replace(mut p.over, n)
+    p.sheet.hover_hits(p.input.doc, old, n)
+}
+
+/// Scrolls the scrollable box at a point by `by`: returns the box that scrolled. .None if there is nowhere to go; dom.NONE if the wheel was used up anyway.
+pub fn Page.roll(mut p: Page, x: f32, y: f32, by: f32) -> Option<u32> {
+    let (n, _) = p.node_at(x, y)
+    if n == 0 { return .None }
+    while n != crimson.dom.NONE && n.to_u64() < p.input.doc.nodes.len() {
+        if p.out.rolls.lookup(n) is .Some(most) {
+            let old = std.num.min(p.input.rolls.lookup(n) ?? 0.0, most)
+            let new = std.num.min(std.num.max(old + by, 0.0), most)
+            if std.f32.abs(new - old) > 0.5 {
+                p.input.rolls.insert(n, new)
+                return .Some(n)
+            }
+        }
+        if n.to_u64() < p.input.styles.list.len() && p.input.styles.list[n.to_u64()].pos == .Fixed { return if p.out.rolls.contains(n) { .Some(crimson.dom.NONE) } else { .None } }
+        n = p.input.doc.nodes[n.to_u64()].parent
+    }
+    .None
+}
+
+/// The link element (<a>) at a point, or dom.NONE.
+pub fn Page.anchor_at(p: Page, x: f32, y: f32) -> u32 {
+    let (n, _) = p.node_at(x, y)
+    if n == 0 { return crimson.dom.NONE }
+    let a = p.input.doc.closest(n, "a")
+    if a != crimson.dom.NONE && p.input.doc.has(a, "href") { a } else { crimson.dom.NONE }
+}
+
+/// The link of the topmost element at a point.
+pub fn Page.link_at(p: Page, x: f32, y: f32) -> Option<str> {
+    let a = p.anchor_at(x, y)
+    if a == crimson.dom.NONE { return .None }
+    if p.input.doc.attr(a, "href") is .Some(h) { .Some(crimson.net.resolve(p.input.doc.base, h)) } else { .None }
+}
+
+/// The mouse pointer at a point (in the order of Style.pointer).
+pub fn Page.shape_at(p: Page, x: f32, y: f32) -> u8 {
+    let (n, _) = p.node_at(x, y)
+    if n == 0 || n.to_u64() >= p.input.styles.list.len() { return 0 }
+    let want = p.input.styles.list[n.to_u64()].pointer
+    if want > 1 { return if want == 3 { 0 } else { want } }
+    if crimson.form.typable(p.input.doc, n) { return 2 }
+    let tag = p.input.doc.nodes[n.to_u64()].tag
+    if want == 1 || p.input.doc.closest(n, "a") != crimson.dom.NONE { return 1 }
+    if tag == "input" || tag == "button" || tag == "select" { return 0 }
+    // The text under the pointer can be selected
+    for i in 0..p.out.items.len() {
+        let q = p.out.items[i]
+        let yy = if q.fixed { y - p.scroll } else { y }
+        if q.kind == .Text && x >= q.x && x < q.x + q.w && yy >= q.y && yy < q.y + q.h && crimson.select.able(p, i) { return 2 }
+    }
+    0
+}
+
+/// Paints the page on the canvas starting at (`left`, `top`); `zoom` is the scale.
+pub fn Page.paint(p: Page, mut c: crimson.paint.Canvas, mut f: crimson.font.Fonts, left: f32, top: f32, zoom: f32) needs { crimson.font.Native } {
+    c.set_clip(left.to_i32(), top.to_i32(), c.w, c.h)
+    let bg: u32 = 0xffffffff
+    // Canvas background: html, or body
+    if p.input.styles.list.len() > 2 {
+        let hb = p.input.styles.list[0].bg
+        let bb = p.input.styles.list[2].bg
+        bg = if (hb >> 24) != 0 { hb } else if (bb >> 24) != 0 { bb } else { bg }
+    }
+    c.rect(left, top, c.w.to_f32(), c.h.to_f32(), bg | 0xff000000)
+    let oy = top - p.scroll * zoom
+    let sel = crimson.select.range(p)
+    for i in 0..p.out.items.len() {
+        let q = p.out.items[i]
+        let x = q.x * zoom + left
+        // position:fixed isn't affected by scrolling
+        let y = q.y * zoom + (if q.fixed { top } else { oy })
+        let w = q.w * zoom
+        let h = q.h * zoom
+        if y > c.h.to_f32() || y + h < top - 40.0 || q.kind == .Hit || q.opacity <= 0.002 { continue }
+        p.clip_for(mut c, q.clip, left, top, if q.fixed { top } else { oy }, zoom)
+        if c.clip.x0 >= c.clip.x1 || c.clip.y0 >= c.clip.y1 { continue }
+        let r = q.radius * zoom
+        let col = fade(q.color, q.opacity)
+        c.square = q.square
+        match q.kind {
+            .Rect => if q.turn != 0.0 { c.slab(x + w / 2.0, y + h / 2.0, w, h, q.turn, col) } else if q.color2 != 0 { c.gradient(x, y, w, h, r, col, fade(q.color2, q.opacity), q.horizontal) } else { c.round(x, y, w, h, r, col) },
+            .Shadow => c.shadow(x, y, w, h, r, q.px * zoom, q.py * zoom, q.size * zoom, q.spacing * zoom, col),
+            .Border => border(mut c, q, x, y, w, h, r, zoom),
+            .Text => {
+                let base = q.base * zoom + (if q.fixed { top } else { oy })
+                let (s0, s1) = crimson.select.part(sel, i, q.text.len())
+                if s1 > s0 && crimson.select.able(p, i) {
+                    let a = f.width(q.face, q.size * zoom, q.spacing * zoom, q.text[..s0])
+                    let b = if s1 == q.text.len() { q.w * zoom } else { f.width(q.face, q.size * zoom, q.spacing * zoom, q.text[..s1]) }
+                    // Extend to the next piece on the same line: no empty gap between words
+                    if i < sel.i1 && i + 1 < p.out.items.len() {
+                        let z = p.out.items[i + 1]
+                        if z.kind == .Text && std.f32.abs(z.base - q.base) < 1.0 && z.x >= q.x && (z.x - q.x - q.w) < q.size { b = (z.x - q.x) * zoom }
+                    }
+                    c.rect(x + a, y, b - a, h, 0xffb4d5fe)
+                }
+                let used = f.draw(mut c, x, base, q.face, q.size * zoom, q.spacing * zoom, col, q.text)
+                let t = std.num.max(q.size * zoom / 16.0, 1.0).round()
+                if (q.deco & 1) != 0 { c.rect(x, base + 2.0 * zoom, used, t, col) }
+                if (q.deco & 2) != 0 { c.rect(x, base - q.size * zoom * 0.3, used, t, col) }
+            }
+            .Image => {
+                if r >= 0.8 { c.mask[1] = crimson.paint.Mask { x: x.round(), y: y.round(), w: (x + w).round() - x.round(), h: (y + h).round() - y.round(), r: std.num.min(r, std.num.min(w, h) / 2.0), square: q.square } }
+                if q.tint > 0 && q.tint.to_u64() <= p.out.tints.len() { c.tint = .Some(p.out.tints[q.tint.to_u64() - 1]) }
+                c.ink = q.color
+                if q.turn != 0.0 {
+                    let z = p.input.pics[q.pic.to_u64()]
+                    let k = if q.fit == 1 && z.w > 0 && z.h > 0 { std.num.min(w / z.w.to_f32(), h / z.h.to_f32()) } else { 0.0 }
+                    c.image_turned(z, x + w / 2.0, y + h / 2.0, if k > 0.0 { z.w.to_f32() * k } else { w }, if k > 0.0 { z.h.to_f32() * k } else { h }, q.turn, q.opacity)
+                } else { picture(mut c, p.input.pics[q.pic.to_u64()], q, x, y, w, h, zoom) }
+                c.tint = .None
+                c.ink = 0
+                c.mask[1] = crimson.paint.Mask {}
+            }
+            .Caret => {
+                c.ring(x - 3.0, y - 3.0, w + 6.0, h + 6.0, 5.0, 2.0, 0x553b82f6)
+                c.rect((q.px * zoom + left).round(), if q.py != 0.0 { y + q.py * zoom } else { y + (h - q.size * zoom) / 2.0 }, std.num.max(1.5 * zoom, 2.0), q.size * zoom, if p.blink { 0 } else { 0xff18181b })
+            }
+            .Check => {
+                let on = q.fit >= 2
+                let rr = if (q.fit & 1) != 0 { w / 2.0 } else { 3.0 * zoom }
+                c.round(x, y, w, h, rr, fade(if on { 0xff2563eb } else { 0xffffffff }, q.opacity))
+                if !on { c.ring(x, y, w, h, rr, 1.2, fade(0xff71717a, q.opacity)) }
+                if on && (q.fit & 1) != 0 { c.round(x + w * 0.3, y + h * 0.3, w * 0.4, h * 0.4, w * 0.2, fade(0xffffffff, q.opacity)) }
+                if on && (q.fit & 1) == 0 {
+                    c.line(x + w * 0.24, y + h * 0.52, x + w * 0.43, y + h * 0.71, 1.6 * zoom, fade(0xffffffff, q.opacity))
+                    c.line(x + w * 0.43, y + h * 0.71, x + w * 0.77, y + h * 0.31, 1.6 * zoom, fade(0xffffffff, q.opacity))
+                }
+            }
+            .Bullet => if q.fit == 3 { c.rect(x, y, w, h, col) } else if q.fit == 2 { c.ring(x, y, w, h, w, 1.0, col) } else { c.round(x, y, w, h, w, col) },
+            _ => {}
+        }
+    }
+    c.square = 0
+    c.mask[0] = crimson.paint.Mask {}
+    c.reset_clip()
+}
+
+priv fn fade(c: u32, o: f32) -> u32 {
+    if o >= 1.0 { return c }
+    (((c >> 24).to_f32() * std.num.max(o, 0.0)).to_u32() << 24) | (c & 0xffffff)
+}
+
+priv fn Page.clip_for(p: Page, mut c: crimson.paint.Canvas, clip: u32, left: f32, top: f32, oy: f32, zoom: f32) {
+    let x0 = left
+    let y0 = top
+    let x1 = c.w.to_f32()
+    let y1 = c.h.to_f32()
+    let k = clip
+    c.mask[0] = crimson.paint.Mask {}
+    while k != 0 {
+        let b = p.out.clips[k.to_u64() - 1]
+        if b.radius * zoom >= 0.8 && c.mask[0].r == 0.0 {
+            let mx = (b.x * zoom + left).round()
+            let my = (b.y * zoom + oy).round()
+            let mw = ((b.x + b.w) * zoom + left).round() - mx
+            let mh = ((b.y + b.h) * zoom + oy).round() - my
+            c.mask[0] = crimson.paint.Mask { x: mx, y: my, w: mw, h: mh, r: std.num.min(b.radius * zoom, std.num.min(mw, mh) / 2.0), square: b.square }
+        }
+        x0 = std.num.max(x0, b.x * zoom + left)
+        y0 = std.num.max(y0, b.y * zoom + oy)
+        x1 = std.num.min(x1, (b.x + b.w) * zoom + left)
+        y1 = std.num.min(y1, (b.y + b.h) * zoom + oy)
+        k = b.parent
+    }
+    c.set_clip(x0.round().to_i32(), y0.round().to_i32(), x1.round().to_i32(), y1.round().to_i32())
+}
+
+priv fn border(mut c: crimson.paint.Canvas, q: crimson.layout.Item, x: f32, y: f32, w: f32, h: f32, r: f32, zoom: f32) {
+    let b = q.bw
+    if q.turn != 0.0 {
+        // Each side is its own turned strip
+        let cs = q.turn.cos()
+        let sn = q.turn.sin()
+        for i in 0..4 {
+            let t = b[i] * zoom
+            if t <= 0.0 { continue }
+            let flat = i == 0 || i == 2
+            let ox: f32 = if i == 1 { (w - t) / 2.0 } else if i == 3 { (t - w) / 2.0 } else { 0.0 }
+            let oy: f32 = if i == 2 { (h - t) / 2.0 } else if i == 0 { (t - h) / 2.0 } else { 0.0 }
+            c.slab(x + w / 2.0 + ox * cs - oy * sn, y + h / 2.0 + ox * sn + oy * cs, if flat { w } else { t }, if flat { t } else { h }, q.turn, fade(q.bc[i], q.opacity))
+        }
+        return
+    }
+    if r >= 0.8 && b[0] == b[1] && b[1] == b[2] && b[2] == b[3] && q.bc[0] == q.bc[2] {
+        c.ring(x, y, w, h, r, std.num.max(b[0] * zoom, 1.0), fade(q.bc[0], q.opacity))
+        return
+    }
+    if b[0] > 0.0 { c.rect(x, y, w, b[0] * zoom, fade(q.bc[0], q.opacity)) }
+    if b[2] > 0.0 { c.rect(x, y + h - b[2] * zoom, w, b[2] * zoom, fade(q.bc[2], q.opacity)) }
+    if b[3] > 0.0 { c.rect(x, y, b[3] * zoom, h, fade(q.bc[3], q.opacity)) }
+    if b[1] > 0.0 { c.rect(x + w - b[1] * zoom, y, b[1] * zoom, h, fade(q.bc[1], q.opacity)) }
+}
+
+/// fit: 0 fill, 1 contain, 2 cover, 3 background at its natural size.
+priv fn picture(mut c: crimson.paint.Canvas, p: crimson.paint.Pic, q: crimson.layout.Item, x: f32, y: f32, w: f32, h: f32, zoom: f32) {
+    let iw = p.w.to_f32()
+    let ih = p.h.to_f32()
+    if iw <= 0.0 || ih <= 0.0 { return }
+    if q.fit == 0 {
+        c.image(p, x, y, w, h, 0.0, 0.0, iw, ih, q.opacity)
+        return
+    }
+    if q.fit == 2 {
+        let k = std.num.max(w / iw, h / ih)
+        let sw = w / k
+        let sh = h / k
+        c.image(p, x, y, w, h, (iw - sw) / 2.0, (ih - sh) / 2.0, (iw + sw) / 2.0, (ih + sh) / 2.0, q.opacity)
+        return
+    }
+    let k = if q.fit == 1 { std.num.min(w / iw, h / ih) } else { zoom }
+    let tw = iw * k
+    let th = ih * k
+    if q.fit == 3 && (q.bw[0] > 0.0 || q.bw[1] > 0.0) {
+        tw = if q.bw[0] > 0.0 { q.bw[0] * zoom } else { q.bw[1] * zoom * iw / ih }
+        th = if q.bw[1] > 0.0 { q.bw[1] * zoom } else { q.bw[0] * zoom * ih / iw }
+    }
+    let px = if q.fit == 1 && q.color == 0 { (w - tw) / 2.0 } else { bg_at(q.px, w - tw, zoom) }
+    let py = if q.fit == 1 && q.color == 0 { (h - th) / 2.0 } else { bg_at(q.py, h - th, zoom) }
+    let keep = c.clip
+    c.set_clip(std.num.max(keep.x0, x.round().to_i32()), std.num.max(keep.y0, y.round().to_i32()), std.num.min(keep.x1, (x + w).round().to_i32()), std.num.min(keep.y1, (y + h).round().to_i32()))
+    if q.fit == 3 && q.tile && tw >= 1.0 && th >= 1.0 {
+        let ty = y + py - (py / th).ceil() * th
+        let rows: u32 = 0
+        while ty < y + h && rows < 3000 {
+            let tx = x + px - (px / tw).ceil() * tw
+            let cols: u32 = 0
+            while tx < x + w && cols < 3000 {
+                if ty < keep.y1.to_f32() && ty + th > keep.y0.to_f32() { c.image(p, tx, ty, tw, th, 0.0, 0.0, iw, ih, q.opacity) }
+                tx += tw
+                cols += 1
+            }
+            ty += th
+            rows += 1
+        }
+    } else {
+        c.image(p, x + px, y + py, tw, th, 0.0, 0.0, iw, ih, q.opacity)
+    }
+    c.clip = keep
+}
+
+/// Percentages are stored in the px field multiplied by 10000.
+priv fn bg_at(v: f32, free: f32, zoom: f32) -> f32 {
+    let pct = (v / 10000.0).round()
+    if std.f32.abs(v) >= 2500.0 {
+        let half = (v / 5000.0).round() / 2.0
+        return free * half + (v - half * 10000.0) * zoom
+    }
+    pct * free + v * zoom
+}
+
+test "style addresses resolve relative to the file" {
+    assert rebase("a{b:url(x.png)} c{d:url( 'y/z.png' )}", "https://h.com/css/m.css") == "a{b:url(\"https://h.com/css/x.png\")} c{d:url(\"https://h.com/css/y/z.png\" )}"
+    assert rebase("a{b:url(", "https://h.com/") == "a{b:url("
+}
+
+test "resources are collected" {
+    let jobs: Vec<crimson.net.Job> = []
+    let p = build(crimson.net.Reply { gen: 1, what: .Page, key: 0, url: "https://h.com/a/", kind: "text/html", body: std.bytes.of_str("<link rel=stylesheet href=/s.css><style>p{}</style><img src=i.png><img src=i.png><p style='display:none'><img src=hidden.png></p>") }, false, false, mut jobs)
+    // The first image is requested together with the style sheet; a hidden one never is
+    assert jobs.len() == 2 && jobs[0].url == "https://h.com/s.css" && jobs[1].url == "https://h.com/a/i.png"
+    p.restyle(crimson.style.ua_sheet(), 400.0, 300.0, mut jobs)
+    assert jobs.len() == 2 && p.input.pic_of.is_empty()
+    assert p.left_css == 1 && p.left_pics == 1
+}
+
+test "the place of a #target is right inside a scrolled box too" {
+    provide { crimson.font.Ft, std.Unsafe } {
+        let f = crimson.font.Fonts.open()
+        let jobs: Vec<crimson.net.Job> = []
+        let p = build(crimson.net.Reply { gen: 1, what: .Page, key: 0, url: "https://h.com/", kind: "text/html", body: std.bytes.of_str("<body style='margin:0'><div style='position:absolute;top:500px;left:0'><p style='margin:0;height:40px'>a</p><section id=x>hedef</section></div>") }, false, false, mut jobs)
+        p.restyle(crimson.style.ua_sheet(), 400.0, 300.0, mut jobs)
+        p.relayout(mut f)
+        let n: u32 = 0
+        for i in 0..p.input.doc.nodes.len() { if p.input.doc.nodes[i].id == "x" { n = i.to_u32() } }
+        let y = p.top_of(n) ?? 0.0
+        assert n > 0 && y >= 540.0 && y < 550.0
+    }
+}

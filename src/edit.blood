@@ -1,0 +1,111 @@
+/// Text editing: caret, selection and keys. Shared by the address bar, form fields and panel boxes.
+namespace crimson.edit
+
+priv fn prev(s: str, at: u64) -> u64 { if at == 0 { 0 } else { s.floor_char_boundary(at - 1) } }
+pub fn next(s: str, at: u64) -> u64 {
+    if at >= s.len() { return s.len() }
+    let (_, k) = crimson.font.scalar(s, at)
+    at + k
+}
+
+/// Ctrl+arrow: start/end of a word.
+priv fn jump(s: str, at: u64, back: bool) -> u64 {
+    let i = at
+    if back {
+        while i > 0 && s.byte(i - 1) == ' ' { i -= 1 }
+        while i > 0 && s.byte(i - 1) != ' ' && s.byte(i - 1) != '/' { i -= 1 }
+        if i == at && i > 0 { i = prev(s, i) }
+        return i
+    }
+    while i < s.len() && s.byte(i) != ' ' && s.byte(i) != '/' { i += 1 }
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '/') { i += 1 }
+    i
+}
+
+/// The selected range.
+pub fn span(s: str, caret: u64, mark: u64) -> (u64, u64) {
+    let a = std.num.min(caret, s.len())
+    let b = std.num.min(mark, s.len())
+    (std.num.min(a, b), std.num.max(a, b))
+}
+
+/// Applies a key; `mark` is the fixed end of the selection (equal to the caret when nothing is selected).
+pub fn key(mut s: str, mut caret: u64, mut mark: u64, sym: u64, text: str, shift: bool, ctrl: bool) {
+    let at = std.num.min(caret, s.len())
+    let (lo, hi) = span(s, caret, mark)
+    let move_ = true
+    let to = at
+    match sym {
+        0xff51 | 0xff96 => { to = if lo < hi && !shift { lo } else if ctrl { jump(s, at, true) } else { prev(s, at) } }
+        0xff53 | 0xff98 => { to = if lo < hi && !shift { hi } else if ctrl { jump(s, at, false) } else { next(s, at) } }
+        0xff50 | 0xff95 => {
+            to = at
+            while to > 0 && !ctrl && s.byte(to - 1) != '\n' { to -= 1 }
+            if ctrl { to = 0 }
+        }
+        0xff57 | 0xff9c => {
+            to = if ctrl { s.len() } else { at }
+            while to < s.len() && s.byte(to) != '\n' { to += 1 }
+        }
+        0xff52 | 0xff54 => {
+            // The same column counted from the start of the line
+            let a = at
+            while a > 0 && s.byte(a - 1) != '\n' { a -= 1 }
+            let col = at - a
+            if sym == 0xff52 {
+                if a == 0 { to = 0 } else {
+                    let b = a - 1
+                    while b > 0 && s.byte(b - 1) != '\n' { b -= 1 }
+                    to = s.floor_char_boundary(std.num.min(b + col, a - 1))
+                }
+            } else {
+                let e = at
+                while e < s.len() && s.byte(e) != '\n' { e += 1 }
+                if e >= s.len() { to = e } else {
+                    let z = e + 1
+                    while z < s.len() && s.byte(z) != '\n' { z += 1 }
+                    to = s.floor_char_boundary(std.num.min(e + 1 + col, z))
+                }
+            }
+        }
+        _ => { move_ = false }
+    }
+    if move_ {
+        caret = to
+        if !shift { mark = to }
+        return
+    }
+    if sym == 0xff08 || sym == 0xffff {
+        let (a, b) = if lo < hi { (lo, hi) } else if sym == 0xff08 { (if ctrl { jump(s, at, true) } else { prev(s, at) }, at) } else { (at, if ctrl { jump(s, at, false) } else { next(s, at) }) }
+        s = "${s[..a]}${s[b..]}"
+        caret = a
+        mark = a
+        return
+    }
+    if text.is_empty() { return }
+    s = "${s[..lo]}$text${s[hi..]}"
+    caret = lo + text.len()
+    mark = caret
+}
+
+test "editing: selection, deletion, jumping by words" {
+    let s = "ağaç ev"
+    let (c, m): (u64, u64) = (s.len(), s.len())
+    key(mut s, mut c, mut m, 0xff51, "", true, false)
+    key(mut s, mut c, mut m, 0xff51, "", true, false)
+    assert span(s, c, m) == (7, 9)
+    key(mut s, mut c, mut m, 0, "yol", false, false)
+    assert s == "ağaç yol" && c == m
+    key(mut s, mut c, mut m, 0xff51, "", false, true)
+    assert c == 7
+    key(mut s, mut c, mut m, 0xff08, "", false, false)
+    key(mut s, mut c, mut m, 0xff08, "", false, false)
+    assert s == "ağayol"
+    let t = "bir\nikinci"
+    c = 6
+    m = 6
+    key(mut t, mut c, mut m, 0xff52, "", false, false)
+    assert c == 2
+    key(mut t, mut c, mut m, 0xff54, "", false, false)
+    assert c == 6
+}

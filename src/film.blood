@@ -1,0 +1,161 @@
+/// Page videos: MP4/H.264, without sound. Only a video visible on screen is downloaded and played.
+namespace crimson.film
+
+pub struct Film {
+    url: str
+    /// The C decoder; 0 not there yet
+    h: u64 = 0
+    pic: u32 = 0
+    /// Requested, arrived or failed to open
+    asked: bool = false
+    broken: bool = false
+    over: bool = false
+}
+
+/// Where the new frame is on screen (window pixels)
+@derive(Copy)
+pub struct Spot { x0: i32, y0: i32, x1: i32, y1: i32 }
+
+/// The first playable source.
+pub fn source(d: crimson.dom.Doc, n: u32) -> str {
+    let own = d.attr_or(n, "src", "")
+    if !own.trim().is_empty() { return own }
+    for k in d.nodes[n.to_u64()].kids {
+        if d.nodes[k.to_u64()].tag != "source" { continue }
+        let kind = crimson.text.lower(d.attr_or(k, "type", "video/mp4"))
+        let u = d.attr_or(k, "src", "")
+        if kind.contains("mp4") && !u.trim().is_empty() { return u }
+    }
+    ""
+}
+
+/// The user's choice, or the script's play()/pause() call, or autoplay.
+pub fn playing(c: crimson.layout.Input, n: u32) -> bool {
+    if c.plays.lookup(n) is .Some(v) { return v }
+    match c.doc.attr_or(n, "data-crimson-play", "") { "1" => true, "0" => false, _ => c.doc.has(n, "autoplay") }
+}
+
+/// After style: ready videos show their frames, the others their posters.
+pub fn bind(mut p: crimson.page.Page, n: u64) {
+    let raw = source(p.input.doc, n.to_u32())
+    if raw.is_empty() { return }
+    let url = crimson.net.resolve(p.input.doc.base, raw)
+    if !url.starts_with("http") && !url.starts_with("file:") || url.starts_with("file:") && p.url.starts_with("http") { return }
+    let at = p.films.len()
+    for i in 0..p.films.len() { if p.films[i].url == url { at = i } }
+    if at == p.films.len() {
+        if at >= 24 { return }
+        p.films.push(Film { url })
+    }
+    p.film_of.insert(n, at)
+    if p.films[at].h != 0 && !p.films[at].broken { p.input.pic_of.insert(n * 2, p.films[at].pic) }
+}
+
+/// Opens a downloaded file; true if the layout changes.
+pub fn arrived(mut p: crimson.page.Page, r: crimson.net.Reply) -> bool needs { crimson.js.Engine } {
+    for i in 0..p.films.len() {
+        if p.films[i].url != r.asked || p.films[i].h != 0 { continue }
+        let loop_: bool = false
+        for e in p.film_of.keys_view() { if (p.film_of.lookup(e) ?? 9999) == i && p.input.doc.has(e.to_u32(), "loop") { loop_ = true } }
+        let h = if r.error.is_empty() { crimson.js.Engine.vid_open(r.body, r.body.len(), if loop_ { 1 } else { 0 }) } else { 0 }
+        if h == 0 {
+            p.films[i].broken = true
+            crimson.live.log(mut p, 1, "Could not open the video: ${r.asked} ${if r.error.is_empty() { "(only MP4/H.264 is supported)" } else { r.error }}")
+            return true
+        }
+        let size = crimson.js.Engine.vid_size(h)
+        p.films[i].h = h
+        p.films[i].pic = p.input.pics.len().to_u32()
+        p.input.pics.push(crimson.paint.Pic { w: (size >> 32).to_u32(), h: (size & 0xffffffff).to_u32() })
+        let keys: Vec<u64> = []
+        for e in p.film_of.keys_view() { if (p.film_of.lookup(e) ?? 9999) == i { keys.push(e) } }
+        for e in keys { p.input.pic_of.insert(e * 2, p.films[i].pic) }
+        return true
+    }
+    false
+}
+
+/// After layout: where the videos are in the paint list.
+pub fn index(mut p: crimson.page.Page) {
+    p.film_items.clear()
+    if p.film_of.len() == 0 { return }
+    for i in 0..p.out.items.len() {
+        if (p.out.items[i].kind == .Image || p.out.items[i].kind == .Rect) && p.film_of.contains(p.out.items[i].node.to_u64()) && p.input.doc.nodes[p.out.items[i].node.to_u64()].tag == "video" { p.film_items.push(i) }
+    }
+}
+
+/// Advances the visible videos. Returns the combined area of the new frames.
+pub fn step(mut p: crimson.page.Page, now: u64, left: f32, top: f32, bottom: f32, right: f32, zoom: f32, mut jobs: Vec<crimson.net.Job>) -> Option<Spot> needs { crimson.js.Engine } {
+    let out: Option<Spot> = .None
+    p.film_live = false
+    for j in 0..p.film_items.len() {
+        let i = p.film_items[j]
+        if i >= p.out.items.len() { continue }
+        let q = (p.out.items[i].x, p.out.items[i].y - (if p.out.items[i].fixed { 0.0 } else { p.scroll }), p.out.items[i].w, p.out.items[i].h)
+        let (x0, y0, x1, y1) = (left + q.0 * zoom, top + q.1 * zoom, left + (q.0 + q.2) * zoom, top + (q.1 + q.3) * zoom)
+        if x1 <= left || x0 >= right || y1 <= top || y0 >= bottom || p.out.items[i].opacity <= 0.01 || q.2 < 2.0 || q.3 < 2.0 { continue }
+        // A slider's hidden slide lies outside the clip box
+        let k = p.out.items[i].clip.to_u64()
+        if k > 0 && k <= p.out.clips.len() {
+            let c = p.out.clips[k - 1]
+            if p.out.items[i].x >= c.x + c.w - 1.0 || p.out.items[i].x + q.2 <= c.x + 1.0 { continue }
+        }
+        let node = p.out.items[i].node
+        let at = p.film_of.lookup(node.to_u64()) ?? 9999
+        if at >= p.films.len() || p.films[at].broken { continue }
+        if p.films[at].h == 0 {
+            if !p.films[at].asked {
+                p.films[at].asked = true
+                jobs.push(crimson.net.Job { gen: p.gen, what: .Video, key: 0, url: p.films[at].url.clone() })
+            }
+            continue
+        }
+        let pic = p.films[at].pic.to_u64()
+        let blank = p.input.pics[pic].px.is_empty()
+        if (!playing(p.input, node) || p.films[at].over) && !blank { continue }
+        if playing(p.input, node) { p.film_live = true }
+        let (iw, ih) = (p.input.pics[pic].w.to_f32(), p.input.pics[pic].h.to_f32())
+        let (sx, sy) = (q.2 * zoom / iw, q.3 * zoom / ih)
+        let g = std.num.min(match p.out.items[i].fit { 1 => std.num.min(sx, sy), _ => std.num.max(sx, sy) }, 1.0)
+        let w = std.num.max((iw * g).round().to_u32(), 2)
+        let h = std.num.max((ih * g).round().to_u32(), 2)
+        let need = w.to_u64() * h.to_u64()
+        if p.film_buf.len() != need { p.film_buf = Vec.filled(need, 0) }
+        let got = crimson.js.Engine.vid_step(p.films[at].h, now.to_f64() / 1000000.0, mut p.film_buf, need, w, h)
+        if got == 2 { p.films[at].over = true }
+        if got != 1 { continue }
+        // The painted frame and the spare one swap places: no second copy
+        let old = std.mem.replace(mut p.input.pics[pic].px, [])
+        p.input.pics[pic].px = std.mem.replace(mut p.film_buf, move old)
+        p.input.pics[pic].pw = w
+        p.input.pics[pic].ph = h
+        let s = Spot { x0: std.num.max(x0, left).floor().to_i32(), y0: std.num.max(y0, top).floor().to_i32(), x1: std.num.min(x1, right).ceil().to_i32(), y1: std.num.min(y1, bottom).ceil().to_i32() }
+        out = .Some(if out is .Some(o) { Spot { x0: std.num.min(o.x0, s.x0), y0: std.num.min(o.y0, s.y0), x1: std.num.max(o.x1, s.x1), y1: std.num.max(o.y1, s.y1) } } else { s })
+    }
+    out
+}
+
+/// Is there a requested video whose first frame hasn't arrived?
+pub fn waiting(p: crimson.page.Page) -> bool {
+    for i in 0..p.films.len() { if p.films[i].asked && !p.films[i].broken && !p.films[i].over && (p.films[i].h == 0 || p.input.pics[p.films[i].pic.to_u64()].px.is_empty()) { return true } }
+    false
+}
+
+/// Moves the decoders to the list of those to be closed.
+pub fn leave(mut p: crimson.page.Page, mut dead: Vec<u64>) {
+    for i in 0..p.films.len() { if p.films[i].h != 0 { dead.push(p.films[i].h) } }
+    p.films.clear()
+    p.film_live = false
+    p.film_items.clear()
+}
+
+test "video source and the decision to play" {
+    let d = crimson.html.parse("<video autoplay><source src=a.webm type=video/webm><source src=b.mp4 type=video/mp4></video><video src=c.mp4></video>")
+    let c = crimson.layout.Input { doc: move d }
+    let v: Vec<u32> = []
+    for i in 0..c.doc.nodes.len() { if c.doc.nodes[i].tag == "video" { v.push(i.to_u32()) } }
+    assert v.len() == 2 && source(c.doc, v[0]) == "b.mp4" && source(c.doc, v[1]) == "c.mp4"
+    assert playing(c, v[0]) && !playing(c, v[1])
+    c.plays.insert(v[1], true)
+    assert playing(c, v[1])
+}

@@ -1,0 +1,86 @@
+/// DOM: nodes live in one array and links are indexes.
+namespace crimson.dom
+
+pub const NONE: u32 = 0xffffffff
+
+pub struct Attr { name: str, value: str }
+
+pub struct Node {
+    /// Tag name; empty for a text node.
+    tag: str = ""
+    text: str = ""
+    attrs: Vec<Attr> = []
+    parent: u32 = 0xffffffff
+    kids: Vec<u32> = []
+    id: str = ""
+    classes: Vec<str> = []
+}
+
+pub struct Doc {
+    nodes: Vec<Node> = []
+    title: str = ""
+    base: str = ""
+    turkish: bool = false
+    /// Scripts are running on the page
+    live: bool = false
+}
+
+pub fn Doc.add(mut d: Doc, parent: u32, move n: Node) -> u32 {
+    let id = d.nodes.len().to_u32()
+    n.parent = parent
+    d.nodes.push(move n)
+    if parent != NONE { d.nodes[parent.to_u64()].kids.push(id) }
+    id
+}
+
+pub fn Doc.attr(d: Doc, n: u32, name: str) -> Option<str> {
+    let node = d.nodes[n.to_u64()]
+    for i in 0..node.attrs.len() {
+        if node.attrs[i].name == name { return .Some(node.attrs[i].value.clone()) }
+    }
+    .None
+}
+
+pub fn Doc.has(d: Doc, n: u32, name: str) -> bool { d.attr(n, name) is .Some(_) }
+
+pub fn Doc.attr_or(d: Doc, n: u32, name: str, fallback: str) -> str {
+    d.attr(n, name) ?? fallback.clone()
+}
+
+pub fn Doc.set_attr(mut d: Doc, n: u32, name: str, value: str) {
+    let k = n.to_u64()
+    for i in 0..d.nodes[k].attrs.len() {
+        if d.nodes[k].attrs[i].name == name {
+            d.nodes[k].attrs[i].value = value.clone()
+            return
+        }
+    }
+    d.nodes[k].attrs.push(Attr { name: name.clone(), value: value.clone() })
+}
+
+pub fn Doc.del_attr(mut d: Doc, n: u32, name: str) {
+    d.nodes[n.to_u64()].attrs.retain { a => a.name != name }
+}
+
+/// All text of a subtree.
+pub fn Doc.text_of(d: Doc, n: u32) -> str {
+    let out = ""
+    collect_text(d, n, mut out)
+    out
+}
+
+fn collect_text(d: Doc, n: u32, mut out: str) {
+    let k = n.to_u64()
+    if d.nodes[k].tag.is_empty() { out.push(d.nodes[k].text) }
+    for i in 0..d.nodes[k].kids.len() { collect_text(d, d.nodes[k].kids[i], mut out) }
+}
+
+/// The first node named `tag` among `n` and its ancestors.
+pub fn Doc.closest(d: Doc, n: u32, tag: str) -> u32 {
+    let c = n
+    while c != NONE {
+        if d.nodes[c.to_u64()].tag == tag { return c }
+        c = d.nodes[c.to_u64()].parent
+    }
+    NONE
+}

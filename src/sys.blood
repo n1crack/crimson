@@ -1,0 +1,30 @@
+/// glibc memory settings: limits the pools that swell per thread.
+namespace crimson.sys
+
+pub extern service Libc {
+    fn mallopt(param: i32, value: i32) -> i32 = "mallopt";
+    fn trim(pad: u64) -> i32 = "malloc_trim";
+    fn poll(@ptr mut fds: [u64], n: u64, ms: i32) -> i32 = "poll";
+}
+
+/// Is there data to read (or a close) on standard input without waiting?
+pub fn input_ready() -> bool needs { Libc } {
+    // struct pollfd { int fd = 0; short events = POLLIN; short revents }
+    let q: Vec<u64> = [0x100000000]
+    Libc.poll(mut q, 1, 0) > 0 && (q[0] >> 48) != 0
+}
+
+/// Waits at most `ms` until `fd` (and standard input, if asked) can be read.
+pub fn wait(fd: i32, input: bool, ms: i32) needs { Libc } {
+    let q: Vec<u64> = [0x100000000 | fd.to_u32().to_u64(), 0x100000000]
+    let _ = Libc.poll(mut q, if input { 2 } else { 1 }, ms)
+}
+
+pub fn setup() needs { Libc } {
+    // M_ARENA_MAX: by default 8 pools per core, each grows up to 64 MB and isn't given back
+    let _ = Libc.mallopt(-8, 2)
+    // M_MMAP_THRESHOLD: what is over 256 KB (images, page bodies) goes straight back to the system when freed
+    let _ = Libc.mallopt(-3, 262144)
+    // M_TRIM_THRESHOLD
+    let _ = Libc.mallopt(-1, 1048576)
+}

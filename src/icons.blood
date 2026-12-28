@@ -1,0 +1,62 @@
+/// Interface icons: opacity masks made once from SVG strokes.
+namespace crimson.icons
+
+@derive(Copy, Eq)
+pub enum Icon { Back, Forward, Reload, Stop, Home, Lock, Warn, Search, Tools, File, Settings, Mark, Plus, Rail, Jump }
+
+const COUNT: u64 = 15
+
+/// Strokes 1.7 wide with round ends on a grid of 24. The Crimson mark: a C holding a cell (an open ring).
+const PATHS: [str; 15] = [
+    "<path d='M14.6 5.6 8.2 12l6.4 6.4'/>",
+    "<path d='M9.4 5.6 15.8 12l-6.4 6.4'/>",
+    "<path d='M19.4 12a7.4 7.4 0 1 1-2.5-5.5M19.6 4.4v4.3h-4.3'/>",
+    "<path d='M7.2 7.2l9.6 9.6M16.8 7.2l-9.6 9.6'/>",
+    "<path d='M4.6 11.2 12 4.8l7.4 6.4M6.8 9.6V19h10.4V9.6M12 19v-4.6'/>",
+    "<rect x='5.6' y='10.8' width='12.8' height='9' rx='2.6'/><path d='M8.6 10.8V8a3.4 3.4 0 0 1 6.8 0v2.8'/>",
+    "<path d='M12 4.2 20.4 19H3.6zM12 10v4.2M12 16.6v.2'/>",
+    "<circle cx='10.8' cy='10.8' r='6.2'/><path d='M19.6 19.6l-4.3-4.3'/>",
+    "<rect x='3.6' y='4.8' width='16.8' height='14.4' rx='3'/><path d='M7.6 9.6 10.2 12l-2.6 2.4M12.6 14.6h3.8'/>",
+    "<path d='M13.5 3.8H7A1.4 1.4 0 0 0 5.6 5.2v13.6A1.4 1.4 0 0 0 7 20.2h10a1.4 1.4 0 0 0 1.4-1.4V8.7zM13.5 3.8v4.9h4.9'/>",
+    "<path d='M4.4 7.6h8.4M18.2 7.6h1.4M4.4 16.4h1.4M11.2 16.4h8.4'/><circle cx='15.5' cy='7.6' r='2.6'/><circle cx='8.5' cy='16.4' r='2.6'/>",
+    "<path stroke-width='3' d='M17.6 7.4a7.2 7.2 0 1 0 0 9.2'/><circle cx='12.4' cy='12' r='2.3' fill='#000' stroke='none'/>",
+    "<path d='M12 5.8v12.4M5.8 12h12.4'/>",
+    "<rect x='3.8' y='5' width='16.4' height='14' rx='3'/><path d='M9.4 5v14'/>",
+    "<path d='M7.6 16.4 16.4 7.6M9.4 7.6h7v7'/>",
+]
+
+pub struct Icons { size: u32 = 0, masks: Vec<Vec<u8>> = [] }
+
+pub fn Icons.open(size: u32) -> Icons {
+    let out = Icons { size }
+    for i in 0..COUNT {
+        let doc = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'>${PATHS[i]}</svg>"
+        let bits: Vec<u8> = []
+        let r = try svg.render(std.bytes.of_str(doc), size.to_u64(), size.to_u64())
+        match r {
+            .Ok(s) => for k in 0..s.pixels.len() / 4 { bits.push(s.pixels[k * 4 + 3]) },
+            .Err(_) => { bits = Vec.filled(size.to_u64() * size.to_u64(), 0) }
+        }
+        out.masks.push(move bits)
+    }
+    out
+}
+
+/// Draws an icon centered at (cx, cy).
+pub fn Icons.draw(k: Icons, mut c: crimson.paint.Canvas, i: Icon, cx: f32, cy: f32, color: u32) {
+    if k.masks.is_empty() { return }
+    let n: u64 = match i { .Back => 0, .Forward => 1, .Reload => 2, .Stop => 3, .Home => 4, .Lock => 5, .Warn => 6, .Search => 7, .Tools => 8, .File => 9, .Settings => 10, .Mark => 11, .Plus => 12, .Rail => 13, .Jump => 14 }
+    let half = k.size.to_f32() / 2.0
+    c.mask((cx - half).round().to_i32(), (cy - half).round().to_i32(), k.size, k.size, k.masks[n], 0, color)
+}
+
+test "icons are drawn" {
+    let k = Icons.open(18)
+    assert k.masks.len() == COUNT
+    for m in k.masks {
+        assert m.len() == 324
+        let sum: u64 = 0
+        for b in m { sum += b.to_u64() }
+        assert sum > 2000
+    }
+}

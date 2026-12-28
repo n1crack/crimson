@@ -1,0 +1,207 @@
+/// Form controls: focus, typing, checking and submitting.
+namespace crimson.form
+
+/// Result of a click or Enter.
+pub enum Outcome { None, Changed, Focus { node: u32 }, Pick { node: u32 }, Send { url: str, post: bool, body: str } }
+
+priv fn kind(d: crimson.dom.Doc, n: u32) -> str { crimson.text.lower(d.attr_or(n, "type", if d.nodes[n.to_u64()].tag == "button" { "submit" } else { "text" })) }
+
+pub fn typable(d: crimson.dom.Doc, n: u32) -> bool {
+    if n.to_u64() >= d.nodes.len() || d.has(n, "disabled") || d.has(n, "readonly") { return false }
+    match d.nodes[n.to_u64()].tag {
+        "textarea" => true,
+        "input" => match kind(d, n) { "checkbox" | "radio" | "submit" | "button" | "reset" | "image" | "file" | "hidden" | "range" | "color" => false, _ => true },
+        _ => false,
+    }
+}
+
+pub fn value(d: crimson.dom.Doc, n: u32) -> str {
+    if d.nodes[n.to_u64()].tag == "textarea" { d.attr(n, "value") ?? d.text_of(n) } else { d.attr_or(n, "value", "") }
+}
+
+priv fn inside(d: crimson.dom.Doc, n: u32, top: u32) -> bool {
+    let k = n
+    while k != crimson.dom.NONE {
+        if k == top { return true }
+        k = d.nodes[k.to_u64()].parent
+    }
+    false
+}
+
+pub fn owner(d: crimson.dom.Doc, n: u32) -> u32 {
+    if d.attr(n, "form") is .Some(id) {
+        for i in 0..d.nodes.len() { if d.nodes[i].tag == "form" && d.nodes[i].id == id { return i.to_u32() } }
+    }
+    d.closest(n, "form")
+}
+
+/// The control of a label.
+priv fn labelled(d: crimson.dom.Doc, n: u32) -> u32 {
+    if d.attr(n, "for") is .Some(id) {
+        for i in 0..d.nodes.len() { if d.nodes[i].id == id { return i.to_u32() } }
+        return crimson.dom.NONE
+    }
+    for i in 0..d.nodes.len() {
+        if crimson.layout.is_control(d.nodes[i].tag) && inside(d, i.to_u32(), n) { return i.to_u32() }
+    }
+    crimson.dom.NONE
+}
+
+pub fn click(mut d: crimson.dom.Doc, node: u32) -> Outcome {
+    if node.to_u64() >= d.nodes.len() { return .None }
+    let n = node
+    let tag = d.nodes[n.to_u64()].tag.clone()
+    if !crimson.layout.is_control(tag) && tag != "button" {
+        let b = d.closest(n, "button")
+        if b != crimson.dom.NONE { n = b } else {
+            let l = d.closest(n, "label")
+            // A link inside a label does its own job
+            if l == crimson.dom.NONE || d.closest(n, "a") != crimson.dom.NONE { return .None }
+            n = labelled(d, l)
+            if n == crimson.dom.NONE { return .None }
+        }
+        tag = d.nodes[n.to_u64()].tag.clone()
+    }
+    if d.has(n, "disabled") { return .None }
+    if typable(d, n) { return .Focus { node: n } }
+    if tag == "select" { return .Pick { node: n } }
+    match kind(d, n) {
+        "checkbox" => {
+            if d.has(n, "checked") { d.del_attr(n, "checked") } else { d.set_attr(n, "checked", "") }
+            .Changed
+        }
+        "radio" => {
+            let name = d.attr_or(n, "name", "")
+            let form = owner(d, n)
+            for i in 0..d.nodes.len() {
+                let k = i.to_u32()
+                if d.nodes[i].tag == "input" && kind(d, k) == "radio" && d.attr_or(k, "name", "") == name && owner(d, k) == form { d.del_attr(k, "checked") }
+            }
+            d.set_attr(n, "checked", "")
+            .Changed
+        }
+        "submit" | "image" => submit(d, owner(d, n), n),
+        _ => .None,
+    }
+}
+
+/// If clicking this element would submit a form, that form and the submitting button; otherwise (NONE, NONE).
+pub fn sender(d: crimson.dom.Doc, n: u32) -> (u32, u32) {
+    let k = n
+    while k != crimson.dom.NONE {
+        let tag = d.nodes[k.to_u64()].tag
+        if tag == "button" || tag == "input" { return if (kind(d, k) == "submit" || kind(d, k) == "image") && !d.has(k, "disabled") { (owner(d, k), k) } else { (crimson.dom.NONE, crimson.dom.NONE) } }
+        k = d.nodes[k.to_u64()].parent
+    }
+    (crimson.dom.NONE, crimson.dom.NONE)
+}
+
+/// Selects an option.
+pub fn choose(mut d: crimson.dom.Doc, sel: u32, option: u64) {
+    let v: Vec<u32> = []
+    crimson.layout.options(d, sel, mut v)
+    for i in 0..v.len() { if i == option { d.set_attr(v[i], "selected", "") } else { d.del_attr(v[i], "selected") } }
+}
+
+priv fn pair(mut out: str, name: str, v: str) {
+    if !out.is_empty() { out.push("&") }
+    std.url.encode_form(mut out, name)
+    out.push("=")
+    std.url.encode_form(mut out, v)
+}
+
+/// The request that submits the form; `by` is the pressed button (dom.NONE if none).
+pub fn submit(d: crimson.dom.Doc, form: u32, by: u32) -> Outcome {
+    if form == crimson.dom.NONE { return .None }
+    let q = ""
+    for i in 0..d.nodes.len() {
+        let n = i.to_u32()
+        let tag = d.nodes[i].tag
+        if !crimson.layout.is_control(tag) && tag != "button" { continue }
+        let name = d.attr_or(n, "name", "")
+        if name.is_empty() || d.has(n, "disabled") || owner(d, n) != form { continue }
+        if tag == "select" {
+            let v: Vec<u32> = []
+            crimson.layout.options(d, n, mut v)
+            let pick = crimson.dom.NONE
+            for x in v { if d.has(x, "selected") { pick = x } }
+            if pick == crimson.dom.NONE && v.len() > 0 { pick = v[0] }
+            if pick != crimson.dom.NONE { pair(mut q, name, d.attr(pick, "value") ?? d.text_of(pick).trim().clone()) }
+            continue
+        }
+        if tag != "textarea" {
+            match kind(d, n) {
+                "checkbox" | "radio" => {
+                    if d.has(n, "checked") { pair(mut q, name, d.attr_or(n, "value", "on")) }
+                    continue
+                }
+                "submit" | "button" | "reset" | "image" | "file" => if n != by { continue },
+                _ => {}
+            }
+        }
+        let v = value(d, n)
+        pair(mut q, name, if tag == "textarea" { v.replace("\r\n", "\n").replace("\n", "\r\n") } else { v })
+    }
+    let act = if by != crimson.dom.NONE && d.has(by, "formaction") { d.attr_or(by, "formaction", "") } else { d.attr_or(form, "action", "") }
+    let url = crimson.net.resolve(d.base, act)
+    if !url.starts_with("http") { return .None }
+    url = "${url[..(url.find("#") catch { _ => url.len() })]}"
+    if crimson.text.lower(d.attr_or(form, "method", "get")) == "post" { return .Send { url, post: true, body: q } }
+    let bare = "${url[..(url.find("?") catch { _ => url.len() })]}"
+    .Send { url: "$bare?$q", post: false, body: "" }
+}
+
+/// Enter: submits the text field's form with its first submit button.
+pub fn enter(d: crimson.dom.Doc, n: u32) -> Outcome {
+    let form = owner(d, n)
+    let by = crimson.dom.NONE
+    for i in 0..d.nodes.len() {
+        let k = i.to_u32()
+        let tag = d.nodes[i].tag
+        if (tag == "button" || tag == "input") && by == crimson.dom.NONE && owner(d, k) == form && (kind(d, k) == "submit" || kind(d, k) == "image") { by = k }
+    }
+    submit(d, form, by)
+}
+
+/// The next field that can be typed into.
+pub fn next(d: crimson.dom.Doc, st: crimson.style.Styles, n: u32, back: bool) -> u32 {
+    let first = crimson.dom.NONE
+    let last = crimson.dom.NONE
+    let take = false
+    for i in 0..std.num.min(d.nodes.len(), st.list.len()) {
+        let k = i.to_u32()
+        if !typable(d, k) || st.list[i].display == .None || st.list[i].hidden { continue }
+        if take { return k }
+        if first == crimson.dom.NONE { first = k }
+        if k == n {
+            if back && last != crimson.dom.NONE { return last }
+            take = !back
+        }
+        last = k
+    }
+    if back { last } else { first }
+}
+
+test "submitting a form" {
+    let d = crimson.html.parse("<form action='/ara?eski=1'><input name=q value='kış montu'><input type=checkbox name=a checked><input type=checkbox name=b><select name=s><option>x<option value=2 selected>y</select><textarea name=t>n&amp;m</textarea><button name=g value=1>Git</button></form>")
+    d.base = "https://h.com/y/"
+    let find = crimson.dom.NONE
+    let box = crimson.dom.NONE
+    let btn = crimson.dom.NONE
+    for i in 0..d.nodes.len() {
+        if d.attr_or(i.to_u32(), "name", "") == "q" { find = i.to_u32() }
+        if d.attr_or(i.to_u32(), "name", "") == "b" { box = i.to_u32() }
+        if d.nodes[i].tag == "button" { btn = i.to_u32() }
+    }
+    assert click(mut d, find) is .Focus { .. }
+    match enter(d, find) { .Send { url, post, .. } => { assert url == "https://h.com/ara?q=k%C4%B1%C5%9F+montu&a=on&s=2&t=n%26m&g=1" && !post
+        }
+        _ => { assert false }
+    }
+    assert click(mut d, box) is .Changed
+    d.set_attr(d.closest(find, "form"), "method", "POST")
+    match click(mut d, btn) { .Send { url, post, body } => { assert post && url == "https://h.com/ara?eski=1" && body.contains("&b=on&")
+        }
+        _ => { assert false }
+    }
+}

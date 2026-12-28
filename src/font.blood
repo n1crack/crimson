@@ -1,0 +1,426 @@
+/// Fonts: binds to FreeType directly through Blood FFI and keeps a glyph cache.
+namespace crimson.font
+
+pub extern service Ft {
+    fn init(@ptr mut out: [u64]) -> i32 = "FT_Init_FreeType";
+    fn new_face(lib: u64, path: std.ffi.CStr, idx: i64, @ptr mut out: [u64]) -> i32 = "FT_New_Face";
+    fn new_memory(lib: u64, @ptr data: [u8], size: i64, idx: i64, @ptr mut out: [u64]) -> i32 = "FT_New_Memory_Face";
+    fn done(face: u64) -> i32 = "FT_Done_Face";
+    fn set_size(face: u64, w: i64, h: i64, rx: u32, ry: u32) -> i32 = "FT_Set_Char_Size";
+    fn char_index(face: u64, code: u64) -> u32 = "FT_Get_Char_Index";
+    fn table(face: u64, tag: i32) -> u64 = "FT_Get_Sfnt_Table";
+    fn load_glyph(face: u64, glyph: u32, flags: i32) -> i32 = "FT_Load_Glyph";
+    fn set_transform(face: u64, matrix: u64, @ptr delta: [i64]) = "FT_Set_Transform";
+}
+
+/// Services needed to measure and draw text.
+pub bundle Native = { Ft, std.Unsafe }
+
+@derive(Copy)
+pub struct Glyph { w: u32 = 0, h: u32 = 0, left: i32 = 0, top: i32 = 0, at: u64 = 0 }
+
+@derive(Copy)
+priv struct Adv { em: f32, face: u32, glyph: u32 }
+
+pub struct Fonts {
+    lib: u64 = 0
+    /// 0..12: family*4 + bold + 2*italic; fallbacks after that
+    faces: Vec<u64> = []
+    upem: Vec<f32> = []
+    asc: Vec<f32> = []
+    desc: Vec<f32> = []
+    gap: Vec<f32> = []
+    /// Average and widest letter (em): natural width of a text field
+    avg: Vec<f32> = []
+    most: Vec<f32> = []
+    /// Height of capital letters (em)
+    cap: Vec<f32> = []
+    size_now: Vec<u32> = []
+    latin: Vec<Adv> = []
+    wide: Map<u64, Adv> = Map.new()
+    glyphs: Map<u64, Glyph> = Map.new()
+    bits: Vec<u8> = []
+    fallback_open: u64 = 0
+    /// WEB and after: file data (must live as long as the face is open) and the faces to try in order
+    data: Vec<Vec<u8>> = []
+    chain: Vec<Vec<u32>> = []
+    /// Windows fonts were found
+    system: bool = false
+}
+
+const LATIN: u64 = 0x250
+
+priv fn candidates(k: u64) -> Vec<str> {
+    let w = "/mnt/c/Windows/Fonts"
+    let l = "/usr/share/fonts/truetype"
+    match k {
+        0 => ["$w/arial.ttf", "$l/liberation/LiberationSans-Regular.ttf", "$l/dejavu/DejaVuSans.ttf"],
+        1 => ["$w/arialbd.ttf", "$l/liberation/LiberationSans-Bold.ttf", "$l/dejavu/DejaVuSans-Bold.ttf"],
+        2 => ["$w/ariali.ttf", "$l/liberation/LiberationSans-Italic.ttf", "$l/dejavu/DejaVuSans-Oblique.ttf"],
+        3 => ["$w/arialbi.ttf", "$l/liberation/LiberationSans-BoldItalic.ttf", "$l/dejavu/DejaVuSans-BoldOblique.ttf"],
+        4 => ["$w/times.ttf", "$l/liberation/LiberationSerif-Regular.ttf", "$l/dejavu/DejaVuSerif.ttf"],
+        5 => ["$w/timesbd.ttf", "$l/liberation/LiberationSerif-Bold.ttf", "$l/dejavu/DejaVuSerif-Bold.ttf"],
+        6 => ["$w/timesi.ttf", "$l/liberation/LiberationSerif-Italic.ttf", "$l/dejavu/DejaVuSerif-Italic.ttf"],
+        7 => ["$w/timesbi.ttf", "$l/liberation/LiberationSerif-BoldItalic.ttf", "$l/dejavu/DejaVuSerif-BoldItalic.ttf"],
+        8 => ["$w/consola.ttf", "$l/liberation/LiberationMono-Regular.ttf", "$l/dejavu/DejaVuSansMono.ttf"],
+        9 => ["$w/consolab.ttf", "$l/liberation/LiberationMono-Bold.ttf", "$l/dejavu/DejaVuSansMono-Bold.ttf"],
+        10 => ["$w/consolai.ttf", "$l/liberation/LiberationMono-Italic.ttf", "$l/dejavu/DejaVuSansMono-Oblique.ttf"],
+        11 => ["$w/consolaz.ttf", "$l/liberation/LiberationMono-BoldItalic.ttf", "$l/dejavu/DejaVuSansMono-BoldOblique.ttf"],
+        12 => ["$l/dejavu/DejaVuSans.ttf", "$w/segoeui.ttf"],
+        13 => ["$w/seguisym.ttf", "$l/noto/NotoSansSymbols2-Regular.ttf"],
+        14 => ["$w/msyh.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"],
+        15 => ["$w/malgun.ttf"],
+        16 => ["$w/seguiemj.ttf"],
+        17 => ["$w/Nirmala.ttf", "$w/Nirmala.ttc"],
+        18 => ["$w/segoeui.ttf", "$l/noto/NotoSans-Regular.ttf", "$l/dejavu/DejaVuSans.ttf", "$l/liberation/LiberationSans-Regular.ttf"],
+        20 => ["$w/ariblk.ttf", "$l/liberation/LiberationSans-Bold.ttf", "$w/arialbd.ttf"],
+        _ => ["$w/seguisb.ttf", "$w/segoeuib.ttf", "$l/dejavu/DejaVuSans-Bold.ttf", "$l/liberation/LiberationSans-Bold.ttf"],
+    }
+}
+
+const FALLBACKS: u64 = 6
+/// Interface text: regular and semibold
+pub const UI: u32 = 18
+pub const UI_BOLD: u32 = 19
+/// First number of the web fonts
+pub const WEB: u64 = 21
+/// Arial Black: weight 800 and up
+const BLACK: u32 = 20
+
+priv fn Fonts.open_one(mut f: Fonts, k: u64) needs { Native } {
+    let out: Vec<u64> = [0]
+    provide { std.mem.Arena } {
+        for path in candidates(k) {
+            let c = std.ffi.CStr.from_str(path) catch { _ => continue }
+            if Ft.new_face(f.lib, c, 0, mut out) == 0 { break }
+            out[0] = 0
+        }
+    }
+    f.adopt(k, out[0])
+}
+
+/// Puts an opened face at number `k` and reads its metrics.
+priv fn Fonts.adopt(mut f: Fonts, k: u64, face: u64) needs { Native } {
+    while f.faces.len() <= k {
+        f.faces.push(0)
+        f.size_now.push(0)
+        f.upem.push(1.0)
+        f.asc.push(0.9)
+        f.desc.push(0.25)
+        f.gap.push(0.0)
+        f.avg.push(0.5)
+        f.most.push(1.0)
+        f.cap.push(0.7)
+    }
+    f.faces[k] = face
+    f.size_now[k] = 0
+    if face == 0 { return }
+    // FT_FaceRec (LP64): units_per_EM 136, ascender 138, descender 140
+    let u = std.ffi.Ptr.from_raw<u16>(face + 136).read().to_f32()
+    let up = if u > 0.0 { u } else { 1000.0 }
+    f.upem[k] = up
+    f.asc[k] = (std.ffi.Ptr.from_raw<i16>(face + 138).read().to_f32() / up)
+    f.desc[k] = (0.0 - std.ffi.Ptr.from_raw<i16>(face + 140).read().to_f32() / up)
+    // OS/2 table: xAvgCharWidth 2; bbox xMin 104, xMax 120
+    let os2 = Ft.table(face, 2)
+    if os2 != 0 && std.ffi.Ptr.from_raw<u16>(os2).read() >= 2 { f.cap[k] = std.ffi.Ptr.from_raw<i16>(os2 + 122).read().to_f32() / up }
+    if os2 != 0 { f.avg[k] = std.ffi.Ptr.from_raw<i16>(os2 + 2).read().to_f32() / up }
+    f.most[k] = (std.ffi.Ptr.from_raw<i64>(face + 120).read() - std.ffi.Ptr.from_raw<i64>(face + 104).read()).to_f32() / up
+    // height 142: the line gap is what this exceeds the metrics by
+    f.gap[k] = std.num.max(std.ffi.Ptr.from_raw<i16>(face + 142).read().to_f32() / up - f.asc[k] - f.desc[k], 0.0)
+}
+
+pub fn Fonts.open() -> Fonts needs { Native } {
+    let f = Fonts {}
+    let out: Vec<u64> = [0]
+    let _ = Ft.init(mut out)
+    f.lib = out[0]
+    for k in 0..12 { f.open_one(k) }
+    // Missing styles fall back to the family's regular style, and if that is missing too, to sans
+    for k in 0..12 {
+        if f.faces[k] == 0 {
+            let src: u64 = if f.faces[k / 4 * 4] != 0 { k / 4 * 4 } else { 0 }
+            f.faces[k] = f.faces[src]
+            f.upem[k] = f.upem[src]
+            f.asc[k] = f.asc[src]
+            f.desc[k] = f.desc[src]
+            f.gap[k] = f.gap[src]
+            f.avg[k] = f.avg[src]
+            f.most[k] = f.most[src]
+            f.cap[k] = f.cap[src]
+        }
+    }
+    f.open_one(18)
+    f.open_one(19)
+    f.open_one(20)
+    for k in 0..WEB {
+        // 12..17 are fallback faces and are not used directly
+        if k >= 12 && k < 18 {
+            for _c in 0..LATIN { f.latin.push(Adv { em: 0.0, face: 0, glyph: 0 }) }
+            continue
+        }
+        for c in 0..LATIN { f.latin.push(f.lookup(k, c.to_u32())) }
+    }
+    provide { std.mem.Arena } {
+        let out: Vec<u64> = [0]
+        let c = std.ffi.CStr.from_str("/mnt/c/Windows/Fonts/verdana.ttf") catch { _ => return f }
+        if Ft.new_face(f.lib, c, 0, mut out) == 0 && out[0] != 0 {
+            f.system = true
+            let _ = Ft.done(out[0])
+        }
+    }
+    f
+}
+
+/// Heights rounded to whole pixels: that is how browsers lay out lines.
+pub fn Fonts.up(f: Fonts, face: u32, size: f32) -> f32 { (f.asc[face.to_u64()] * size).round() }
+pub fn Fonts.down(f: Fonts, face: u32, size: f32) -> f32 { (f.desc[face.to_u64()] * size).round() }
+
+/// Opens a system file in place of a web font: the data is mapped, not copied.
+pub fn Fonts.add_file(mut f: Fonts, path: str) -> u32 needs { Native } {
+    if f.data.len() > 60 { return 0 }
+    let out: Vec<u64> = [0]
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { _ => return 0 }
+        if Ft.new_face(f.lib, c, 0, mut out) != 0 || out[0] == 0 { return 0 }
+    }
+    let id = WEB + f.data.len()
+    f.data.push([])
+    f.chain.push([])
+    f.adopt(id, out[0])
+    for _c in 0..LATIN { f.latin.push(Adv { em: 0.0, face: 0, glyph: 0 }) }
+    id.to_u32()
+}
+
+pub const LOCAL: str = "yerel:"
+
+/// System fonts that can be asked for by name (if the Windows folder is there).
+pub fn system_faces() -> Vec<crimson.css.FontFace> {
+    let rows: Vec<str> = [
+        "segoe ui|segoeui 400|segoeuib 700|segoeuii 400i|segoeuiz 700i|seguisb 600|seguisbi 600i|segoeuil 300|segoeuisl 350|seguibl 900|seguibli 900i",
+        "system-ui|segoeui 400|segoeuib 700|segoeuii 400i|segoeuiz 700i|seguisb 600|seguisbi 600i|segoeuil 300|segoeuisl 350|seguibl 900|seguibli 900i",
+        "verdana|verdana 400|verdanab 700|verdanai 400i|verdanaz 700i", "tahoma|tahoma 400|tahomabd 700",
+        "georgia|georgia 400|georgiab 700|georgiai 400i|georgiaz 700i", "trebuchet ms|trebuc 400|trebucbd 700|trebucit 400i|trebucbi 700i",
+        "courier new|cour 400|courbd 700|couri 400i|courbi 700i", "courier|cour 400|courbd 700|couri 400i|courbi 700i",
+        "calibri|calibri 400|calibrib 700|calibrii 400i|calibriz 700i|calibril 300", "impact|impact 400", "comic sans ms|comic 400|comicbd 700|comici 400i|comicz 700i",
+        "palatino linotype|pala 400|palab 700|palai 400i|palabi 700i", "lucida console|lucon 400",
+    ]
+    let out: Vec<crimson.css.FontFace> = []
+    for r in rows {
+        let v = r.split("|")
+        for i in 1..v.len() {
+            let q = v[i].split(" ")
+            let italic = q[1].ends_with("i")
+            let w = crimson.text.parse_u32(q[1].replace("i", ""), 400)
+            // Windows maps 500 to semibold and 800 to black
+            let from: u32 = if w == 600 { 500 } else if w == 900 { 800 } else { w }
+            out.push(crimson.css.FontFace { family: v[0].clone(), url: "${LOCAL}/mnt/c/Windows/Fonts/${q[0]}.ttf", weight: from, weight_hi: w, italic })
+        }
+    }
+    out
+}
+
+/// Opens a web font; returns its number, or 0 if it can't be opened.
+pub fn Fonts.add(mut f: Fonts, move data: Vec<u8>) -> u32 needs { Native } {
+    let out: Vec<u64> = [0]
+    if data.len() < 100 || f.data.len() > 60 { return 0 }
+    // FreeType doesn't copy the data; moving the Vec doesn't move its elements
+    if Ft.new_memory(f.lib, data, data.len().to_i64(), 0, mut out) != 0 || out[0] == 0 { return 0 }
+    let id = WEB + f.data.len()
+    f.data.push(move data)
+    f.chain.push([])
+    f.adopt(id, out[0])
+    // Some files have no metrics: use a sensible line height
+    if f.asc[id] <= 0.0 || f.asc[id] > 3.0 || f.desc[id] < 0.0 || f.desc[id] > 2.0 {
+        f.asc[id] = 0.9
+        f.desc[id] = 0.25
+    }
+    for _c in 0..LATIN { f.latin.push(Adv { em: 0.0, face: 0, glyph: 0 }) }
+    id.to_u32()
+}
+
+/// Letters missing from face `id` are looked up in `rest`, in order.
+pub fn Fonts.link(mut f: Fonts, id: u32, move rest: Vec<u32>) needs { Native } {
+    let k = id.to_u64()
+    if f.chain[k - WEB] == rest { return }
+    f.chain[k - WEB] = move rest
+    for c in 0..LATIN {
+        let a = f.lookup(k, c.to_u32())
+        f.latin[k * LATIN + c] = a
+    }
+    f.wide = Map.new()
+}
+
+/// Closes the previous page's fonts; returns their data in face order.
+pub fn Fonts.drop_web(mut f: Fonts) -> Vec<Vec<u8>> needs { Native } {
+    if f.data.is_empty() { return [] }
+    for i in WEB..f.faces.len() { if f.faces[i] != 0 { let _ = Ft.done(f.faces[i]) } }
+    f.faces.truncate(WEB)
+    f.size_now.truncate(WEB)
+    f.upem.truncate(WEB)
+    f.asc.truncate(WEB)
+    f.desc.truncate(WEB)
+    f.gap.truncate(WEB)
+    f.avg.truncate(WEB)
+    f.most.truncate(WEB)
+    f.cap.truncate(WEB)
+    f.latin.truncate(WEB * LATIN)
+    let data = std.mem.replace(mut f.data, [])
+    f.chain = []
+    f.wide = Map.new()
+    f.glyphs = Map.new()
+    f.bits = []
+    data
+}
+
+priv fn Fonts.advance_in(mut f: Fonts, face: u64, glyph: u32) -> f32 needs { Native } {
+    let h = f.faces[face]
+    // FT_LOAD_NO_SCALE: the advance comes in font units
+    if Ft.load_glyph(h, glyph, 1) != 0 { return 0.5 }
+    let slot = std.ffi.Ptr.from_raw<u64>(h + 152).read()
+    std.ffi.Ptr.from_raw<i64>(slot + 128).read().to_f32() / f.upem[face]
+}
+
+priv fn Fonts.lookup(mut f: Fonts, face: u64, c: u32) -> Adv needs { Native } {
+    if f.faces[face] != 0 {
+        let g = Ft.char_index(f.faces[face], c.to_u64())
+        if g != 0 { return Adv { em: f.advance_in(face, g), face: face.to_u32(), glyph: g } }
+    }
+    if face >= WEB {
+        for i in 0..f.chain[face - WEB].len() {
+            let q = f.chain[face - WEB][i].to_u64()
+            if q >= WEB {
+                let g = Ft.char_index(f.faces[q], c.to_u64())
+                if g != 0 { return Adv { em: f.advance_in(q, g), face: q.to_u32(), glyph: g } }
+            } else { return f.lookup(q, c) }
+        }
+    }
+    if c < 0x20 || (c >= 0x200b && c <= 0x200f) || c == 0xfe0f || c == 0xfeff || c == 0xad || c == 0x2060 { return Adv { em: 0.0, face: 0, glyph: 0 } }
+    if c < LATIN.to_u32() { return Adv { em: 0.5, face: face.to_u32(), glyph: 0 } }
+    for k in 0..FALLBACKS {
+        while f.fallback_open <= k {
+            f.open_one(12 + f.fallback_open)
+            f.fallback_open += 1
+        }
+        let h = f.faces[12 + k]
+        if h == 0 { continue }
+        let g = Ft.char_index(h, c.to_u64())
+        if g != 0 { return Adv { em: f.advance_in(12 + k, g), face: (12 + k).to_u32(), glyph: g } }
+    }
+    Adv { em: 0.6, face: face.to_u32(), glyph: 0 }
+}
+
+priv fn Fonts.adv(mut f: Fonts, face: u32, c: u32) -> Adv needs { Native } {
+    if c < 0x250 { return f.latin[face.to_u64() * LATIN + c.to_u64()] }
+    let key = (face.to_u64() << 32) | c.to_u64()
+    if f.wide.get_view(key) is .Some(a) { return Adv { em: a.em, face: a.face, glyph: a.glyph } }
+    let a = f.lookup(face.to_u64(), c)
+    f.wide.insert(key, a)
+    a
+}
+
+/// Width of text in pixels.
+pub fn Fonts.width(mut f: Fonts, face: u32, size: f32, spacing: f32, s: str) -> f32 needs { Native } {
+    let em: f32 = 0.0
+    let n: f32 = 0.0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 128 {
+            em += f.latin[face.to_u64() * LATIN + b.to_u64()].em
+            i += 1
+        } else {
+            let (c, k) = scalar(s, i)
+            em += f.adv(face, c).em
+            i += k
+        }
+        n += 1.0
+    }
+    em * size + n * spacing
+}
+
+/// A UTF-8 code point and its length (`s` is valid UTF-8).
+pub fn scalar(s: str, i: u64) -> (u32, u64) {
+    let b = s.byte(i).to_u32()
+    if b < 0x80 { return (b, 1) }
+    if b < 0xe0 { return (((b & 31) << 6) | (s.byte(i + 1).to_u32() & 63), 2) }
+    if b < 0xf0 { return (((b & 15) << 12) | ((s.byte(i + 1).to_u32() & 63) << 6) | (s.byte(i + 2).to_u32() & 63), 3) }
+    (((b & 7) << 18) | ((s.byte(i + 1).to_u32() & 63) << 12) | ((s.byte(i + 2).to_u32() & 63) << 6) | (s.byte(i + 3).to_u32() & 63), 4)
+}
+
+/// `quarter`: horizontal shift in quarter pixels (0..3).
+priv fn Fonts.glyph(mut f: Fonts, a: Adv, size: f32, quarter: u32) -> Glyph needs { Native } {
+    let sz = (size * 64.0).to_u32()
+    let key = (a.face.to_u64() << 54) ^ (sz.to_u64() << 34) ^ (quarter.to_u64() << 32) ^ a.glyph.to_u64()
+    if f.glyphs.get_view(key) is .Some(g) { return Glyph { w: g.w, h: g.h, left: g.left, top: g.top, at: g.at } }
+    let k = a.face.to_u64()
+    let h = f.faces[k]
+    let out = Glyph {}
+    if h != 0 {
+        if f.size_now[k] != sz {
+            let _ = Ft.set_size(h, 0, sz.to_i64(), 0, 0)
+            f.size_now[k] = sz
+        }
+        let delta: Vec<i64> = [quarter.to_i64() * 16, 0]
+        Ft.set_transform(h, 0, delta)
+        // FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT
+        if Ft.load_glyph(h, a.glyph, 0x10004) == 0 {
+            let slot = std.ffi.Ptr.from_raw<u64>(h + 152).read()
+            let rows = std.ffi.Ptr.from_raw<u32>(slot + 152).read()
+            let width = std.ffi.Ptr.from_raw<u32>(slot + 156).read()
+            let pitch = std.ffi.Ptr.from_raw<i32>(slot + 160).read()
+            let buf = std.ffi.Ptr.from_raw<u64>(slot + 168).read()
+            let mode = std.ffi.Ptr.from_raw<u8>(slot + 178).read()
+            if buf != 0 && pitch > 0 && mode == 2 && rows < 2000 && width < 2000 {
+                out = Glyph {
+                    w: width, h: rows, at: f.bits.len(),
+                    left: std.ffi.Ptr.from_raw<i32>(slot + 192).read(),
+                    top: std.ffi.Ptr.from_raw<i32>(slot + 196).read(),
+                }
+                for y in 0..rows.to_u64() {
+                    let row = std.ffi.Ptr.from_raw<u8>(buf + y * pitch.to_u64())
+                    for x in 0..width.to_u64() { f.bits.push(row.read_at(x)) }
+                }
+            }
+        }
+    }
+    // Keep the glyph cache bounded
+    if f.bits.len() > 6 * 1024 * 1024 {
+        f.glyphs = Map.new()
+        let last: Vec<u8> = []
+        for i in out.at..f.bits.len() { last.push(f.bits[i]) }
+        f.bits = move last
+        out.at = 0
+    }
+    f.glyphs.insert(key, out)
+    out
+}
+
+/// Draws text on the canvas; x: pen start, y: baseline.
+pub fn Fonts.draw(mut f: Fonts, mut c: crimson.paint.Canvas, x: f32, y: f32, face: u32, size: f32, spacing: f32, color: u32, s: str) -> f32 needs { Native } {
+    let pen = x
+    let base = y.round().to_i32()
+    let i: u64 = 0
+    while i < s.len() {
+        let (ch, k) = scalar(s, i)
+        i += k
+        let a = f.adv(face, ch)
+        if ch != ' ' && ch != 0xa0 && (a.glyph != 0 || a.em > 0.0) && pen < c.clip.x1.to_f32() + 4.0 && pen + size * 2.0 > c.clip.x0.to_f32() {
+            let fl = pen.floor()
+            let q = std.num.min(((pen - fl) * 4.0).to_u32(), 3)
+            let g = f.glyph(a, size, q)
+            c.mask(fl.to_i32() + g.left, base - g.top, g.w, g.h, f.bits, g.at, color)
+        }
+        pen += a.em * size + spacing
+    }
+    pen - x
+}
+
+pub fn face_of(s: crimson.style.Style) -> u32 { if s.face != 0 { s.face } else { local_face(s) } }
+
+/// The face to use when there is no web font.
+pub fn local_face(s: crimson.style.Style) -> u32 {
+    if s.family == .Sans && s.weight >= 800 && s.bold && !s.italic { return BLACK }
+    let fam: u32 = match s.family { .Sans => 0, .Serif => 4, .Mono => 8 }
+    fam + (if s.bold { 1 } else { 0 }) + (if s.italic { 2 } else { 0 })
+}

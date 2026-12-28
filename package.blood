@@ -1,0 +1,25 @@
+/// Crimson: a desktop web browser written in Blood.
+Package {
+    name: "crimson"
+    version: "0.1.0"
+    entry: "crimson.main"
+    deps: [
+        Dep { name: "image", source: .Blood },
+        Dep { name: "svg", source: .Blood },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: ["X*", "FT_*", "mallopt", "malloc_trim", "poll", "crimson_js_*", "crimson_vid_*", "crimson_tls_*"]
+        common: Link {
+            c_sources: ["native/crimson_js.c", "native/crimson_box.c", "native/crimson_video.c", "native/crimson_tls.c", "native/quickjs/quickjs.c", "native/quickjs/libregexp.c", "native/quickjs/libunicode.c", "native/quickjs/dtoa.c", "native/quickjs/cutils.c"]
+            include_dirs: ["native/quickjs", "native/openh264"]
+            c_flags: ["-O3", "-D_GNU_SOURCE", "-w"]
+        }
+        linux: Link { libs: ["X11", "Xcursor", "freetype"] }
+    }
+}

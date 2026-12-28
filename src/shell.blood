@@ -1,0 +1,166 @@
+/// Measures of the window shell: top bar, tab rail and page card.
+/// Both painting and hit testing use the numbers here; the page area isn't fixed but follows from this plan.
+namespace crimson.shell
+
+/// Height of the top bar; the page card starts here
+pub const TOP: f32 = 44.0
+/// Narrow and wide width of the rail
+pub const SLIM: f32 = 46.0
+pub const WIDE: f32 = 212.0
+/// Below this window width the wide rail narrows by itself: leaves room for the page
+pub const ROOMY: f32 = 900.0
+/// The ground left on the right of and below the card; the resize edge doesn't overlap the page
+pub const EDGE: f32 = 6.0
+/// Radius of the card's corners
+pub const BEND: f32 = 10.0
+/// Width the scroll bar takes inside the card
+pub const STRIP: f32 = 12.0
+/// Hit width per window button
+pub const KNOB: f32 = 38.0
+/// Tab step in the rail: comfortable and tight
+pub const STEP: f32 = 38.0
+pub const TIGHT: f32 = 30.0
+/// Distance of the line that connects the tabs from the rail's left edge
+pub const VEIN: f32 = 23.0
+
+@derive(Copy)
+pub struct Plan {
+    w: f32 = 1180.0
+    h: f32 = 800.0
+    /// Bottom limit of the rail and card: above the debug panel if it is open
+    low: f32 = 800.0
+    rail: f32 = SLIM
+    wide: bool = false
+    /// The window buttons are ours
+    own: bool = false
+}
+
+/// The layout with a narrow rail; `own` says that the window buttons are ours.
+pub fn Plan.of(w: f32, h: f32, low: f32, own: bool) -> Plan { Plan { w, h, low, own } }
+
+/// Widens the rail if a wide one is asked for and the window is wide enough.
+pub fn Plan.widen(p: Plan, want: bool) -> Plan {
+    let big = want && p.w >= ROOMY
+    Plan { w: p.w, h: p.h, low: p.low, rail: if big { WIDE } else { SLIM }, wide: big, own: p.own }
+}
+
+/// Page card: (left, top, right, bottom), window pixels. The scroll bar is inside STRIP on the right.
+pub fn Plan.card(p: Plan) -> (f32, f32, f32, f32) {
+    (p.rail, TOP, std.num.max(p.w - EDGE, p.rail + 40.0), std.num.max(p.low - EDGE, TOP + 40.0))
+}
+
+/// Center of a button. Top bar: 0 back, 1 forward, 2 reload, 3 home, 6 Crimson menu.
+/// Bottom of the rail: 5 settings, 4 debug, 7 rail width (stacked in the narrow rail, side by side in the wide one).
+pub fn Plan.button(p: Plan, i: u64) -> (f32, f32) {
+    if i < 4 { return (66.0 + i.to_f32() * 36.0, TOP / 2.0) }
+    if i == 6 { return (VEIN, TOP / 2.0) }
+    let k: f32 = if i == 5 { 0.0 } else if i == 4 { 1.0 } else { 2.0 }
+    if p.wide { (if i == 7 { p.rail - VEIN } else { VEIN + k * 36.0 }, p.low - 24.0) } else { (VEIN, p.low - 24.0 - k * 34.0) }
+}
+
+/// In a very short window there is no room for the buttons at the bottom of the rail.
+pub fn Plan.fits(p: Plan, i: u64) -> bool { i < 4 || i == 6 || p.button(i).1 - 16.0 >= TOP + STEP }
+
+/// The button at a point; 9 if none.
+pub fn Plan.button_at(p: Plan, x: f32, y: f32) -> u64 {
+    for i in 0..8 {
+        let (cx, cy) = p.button(i)
+        if p.fits(i) && x >= cx - 17.0 && x < cx + 17.0 && y >= cy - 16.0 && y < cy + 16.0 { return i }
+    }
+    9
+}
+
+/// Address field: (x, width); 32 high, top at 6. With our own frame there is a gap on both sides to hold the window by.
+pub fn Plan.field(p: Plan) -> (f32, f32) {
+    let gap: f32 = if p.own { 22.0 } else { 0.0 }
+    let from = 200.0 + gap
+    let to = p.w - (if p.own { 3.0 * KNOB + 6.0 } else { 0.0 }) - 8.0 - gap
+    let w = std.num.max(std.num.min(to - from, 720.0), 80.0)
+    (std.num.max(std.num.min(p.w / 2.0 - w / 2.0, to - w), from), w)
+}
+
+pub fn Plan.in_field(p: Plan, x: f32, y: f32) -> bool {
+    let (fx, fw) = p.field()
+    x >= fx && x < fx + fw && y >= 6.0 && y < 38.0
+}
+
+/// Window button: 0 minimize, 1 maximize, 2 close; 9 none. The corner pixel belongs to close as well.
+pub fn Plan.knob_at(p: Plan, x: f32, y: f32) -> u64 {
+    let from = p.w - 3.0 * KNOB - 6.0
+    if !p.own || y < 0.0 || y >= TOP || x < from || x >= p.w { return 9 }
+    std.num.min(((x - from) / KNOB).to_u64(), 2)
+}
+
+/// Center of a window button (x).
+pub fn Plan.knob(p: Plan, i: u64) -> f32 { p.w - 6.0 - (2.5 - i.to_f32()) * KNOB }
+
+/// Resize edge with our own frame (0..7 clockwise from top left), or 99.
+pub fn Plan.rim_at(p: Plan, x: f32, y: f32) -> u64 {
+    if !p.own { return 99 }
+    let (l, r, t, b) = (x < 5.0, x >= p.w - 4.0, y < 4.0, y >= p.h - 4.0)
+    let (cl, cr) = (x < 14.0, x >= p.w - 14.0)
+    if t && cl || l && y < 14.0 { 0 } else if t && cr { 2 } else if b && cr || r && y >= p.h - 14.0 { 4 } else if b && cl || l && y >= p.h - 14.0 { 6 } else if t { 1 } else if r { 3 } else if b { 5 } else if l { 7 } else { 99 }
+}
+
+/// Top and bottom limit of the tab list; the "+" node is in this range too.
+pub fn Plan.list(p: Plan) -> (f32, f32) {
+    let top = TOP + 6.0
+    (top, std.num.max(p.low - (if p.wide { 46.0 } else { 114.0 }), top + STEP))
+}
+
+/// Row step for `n` tabs and the "+" node: tightens down to TIGHT as room runs out.
+pub fn Plan.step(p: Plan, n: u64) -> f32 {
+    let (a, b) = p.list()
+    std.num.max(std.num.min((b - a) / (n + 1).to_f32(), STEP), TIGHT)
+}
+
+/// Largest scroll for tabs that don't fit even when tight.
+pub fn Plan.most(p: Plan, n: u64) -> f32 {
+    let (a, b) = p.list()
+    std.num.max((n + 1).to_f32() * p.step(n) - (b - a), 0.0)
+}
+
+test "plan: card, rail and narrow window" {
+    let p = Plan.of(1180.0, 800.0, 800.0, true)
+    assert p.rail == SLIM && !p.wide && p.card() == (46.0, 44.0, 1174.0, 794.0)
+    let q = Plan.of(1180.0, 800.0, 500.0, true).widen(true)
+    assert q.wide && q.card() == (212.0, 44.0, 1174.0, 494.0)
+    // In a narrow window the wide rail narrows by itself: at 700 pixels 648 are left for the page
+    let s = Plan.of(700.0, 500.0, 500.0, true).widen(true)
+    assert !s.wide && s.card().2 - s.card().0 == 648.0
+    let (fx, fw) = s.field()
+    assert fx >= 214.0 && fw >= 300.0 && fx + fw <= 700.0 - 120.0 - 22.0
+    // With the system frame the field also uses the place of the window buttons
+    let (gx, gw) = Plan.of(700.0, 500.0, 500.0, false).field()
+    assert gx == 200.0 && gx + gw == 692.0
+    let (hx, hw) = p.field()
+    assert hw == 720.0 && hx == 230.0
+    assert Plan.of(200.0, 120.0, 120.0, true).card() == (46.0, 44.0, 194.0, 114.0)
+}
+
+test "plan: buttons and window edge" {
+    let p = Plan.of(1180.0, 800.0, 800.0, true)
+    assert p.button_at(66.0, 22.0) == 0 && p.button_at(102.0, 22.0) == 1 && p.button_at(138.0, 22.0) == 2 && p.button_at(174.0, 22.0) == 3
+    assert p.button_at(23.0, 22.0) == 6 && p.button_at(23.0, 776.0) == 5 && p.button_at(23.0, 742.0) == 4 && p.button_at(23.0, 708.0) == 7
+    assert p.button_at(300.0, 22.0) == 9 && p.button_at(23.0, 400.0) == 9 && p.in_field(590.0, 22.0) && !p.in_field(590.0, 40.0)
+    assert p.knob_at(1179.0, 0.0) == 2 && p.knob_at(1100.0, 20.0) == 1 && p.knob_at(1062.0, 20.0) == 0 && p.knob_at(1050.0, 20.0) == 9 && p.knob_at(1170.0, 50.0) == 9
+    assert p.knob(2) == 1155.0 && p.knob(0) == 1079.0
+    assert Plan.of(1180.0, 800.0, 800.0, false).knob_at(1170.0, 20.0) == 9
+    let w = Plan.of(1180.0, 800.0, 800.0, true).widen(true)
+    assert w.button_at(23.0, 776.0) == 5 && w.button_at(59.0, 776.0) == 4 && w.button_at(189.0, 776.0) == 7
+    assert p.rim_at(2.0, 2.0) == 0 && p.rim_at(600.0, 1.0) == 1 && p.rim_at(1178.0, 400.0) == 3 && p.rim_at(1178.0, 798.0) == 4 && p.rim_at(600.0, 400.0) == 99
+    // The card's right edge ends left of the resize band: the scroll bar can be held
+    assert p.rim_at(p.card().2 - 1.0, 400.0) == 99
+    assert Plan.of(1180.0, 800.0, 800.0, false).rim_at(2.0, 2.0) == 99
+    // In a very short window the buttons at the bottom don't cover those of the top bar
+    assert Plan.of(600.0, 130.0, 130.0, true).button_at(23.0, 22.0) == 6
+}
+
+test "plan: the tab step tightens, then scrolls" {
+    let p = Plan.of(1180.0, 800.0, 800.0, true)
+    assert p.list() == (50.0, 686.0)
+    assert p.step(1) == STEP && p.most(1) == 0.0 && p.step(15) == STEP
+    let s = p.step(18)
+    assert s < STEP && s > TIGHT && p.most(18) < 0.01
+    assert p.step(40) == TIGHT && p.most(40) == 41.0 * TIGHT - 636.0
+}

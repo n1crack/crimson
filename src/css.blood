@@ -1,0 +1,1261 @@
+/// CSS parsing: rules, selectors, @media, matching.
+namespace crimson.css
+
+@derive(Copy, Eq)
+pub enum Comb { Descendant, Child, Adjacent, Sibling }
+
+/// A single simple condition.
+pub enum Cond {
+    Id(str)
+    Class(str)
+    /// op: 0 present, 1 =, 2 ~=, 3 |=, 4 ^=, 5 $=, 6 *=
+    Attr { name: str, op: u8, value: str }
+    /// an+b; last: count from the end; type: among elements of the same tag
+    Nth { a: i64, b: i64, last: bool, of_type: bool }
+    Not(Vec<Selector>)
+    Is(Vec<Selector>)
+    /// :has(): its selectors start with Scope
+    Has(Vec<Selector>)
+    Scope
+    Root
+    Empty
+    Link
+    Hover
+    Focus
+    Checked
+    Disabled
+    Never
+}
+
+pub struct Compound { tag: str = "", conds: Vec<Cond> = [] }
+
+/// Parts run right to left; `combs[i]` is the combinator between `parts[i]` and `parts[i+1]`.
+pub struct Selector { parts: Vec<Compound> = [], combs: Vec<Comb> = [], spec: u32 = 0, pseudo: str = "" }
+
+pub struct Decl { name: str, value: str, important: bool = false }
+
+/// layer: @layer order; unlayered rules come on top
+pub struct Rule { sel: Selector, block: u32, order: u32, layer: u32 = 0xffffffff, has: bool = false }
+
+/// @font-face: only a source we can open (woff2, woff, ttf, otf) is kept.
+pub struct FontFace { family: str, url: str, weight: u32 = 400, weight_hi: u32 = 400, italic: bool = false, ranges: Vec<(u32, u32)> = [] }
+
+/// Candidate rule: the first two names an ancestor must have are stored beside it, so rules that can't match are never looked at.
+/// `c`: one of the ids in `groups` must be on the element or an ancestor.
+@derive(Copy)
+priv struct Cand { rule: u32, a: u32 = 1024, b: u32 = 1024, c: u32 = 64 }
+
+/// Rules by the id, class or tag of their rightmost part
+priv struct Index {
+    by_id: Map<str, Vec<Cand>> = Map.new()
+    by_class: Map<str, Vec<Cand>> = Map.new()
+    by_tag: Map<str, Vec<Cand>> = Map.new()
+    /// Only those with a known attribute
+    by_attr: Map<str, Vec<Cand>> = Map.new()
+    any: Vec<Cand> = []
+}
+
+pub struct Sheet {
+    faces: Vec<FontFace> = []
+    rules: Vec<Rule> = []
+    blocks: Vec<Vec<Decl>> = []
+    /// An element's own rules and those of pseudo-elements such as ::before are looked up separately
+    own: Index = Index {}
+    side: Index = Index {}
+    groups: Vec<Vec<u32>> = []
+    has_hover: bool = false
+    /// Rules that contain :hover
+    hovers: Vec<u32> = []
+    layers: Vec<str> = []
+    layer: u32 = 0xffffffff
+}
+
+priv fn hovery(sel: Selector) -> bool {
+    for c in sel.parts { for x in c.conds { match x {
+        .Hover => return true,
+        .Not(l) | .Is(l) | .Has(l) => { for q in l { if hovery(q) { return true } } }
+        _ => {}
+    } } }
+    false
+}
+
+/// Is there a rule that may change the looks when the pointer moves from element `old` to `new`?
+pub fn Sheet.hover_hits(sh: Sheet, d: crimson.dom.Doc, old: u32, new: u32) -> bool {
+    if sh.hovers.is_empty() { return false }
+    for side in 0..2 {
+        let n = if side == 0 { old } else { new }
+        let other = if side == 0 { new } else { old }
+        while n != crimson.dom.NONE && n.to_u64() < d.nodes.len() {
+            if is_tag(d, n) {
+                if within(d, n, other) { break }
+                for k in sh.hovers {
+                    for c in sh.rules[k.to_u64()].sel.parts {
+                        if match_compound(d, c, n, State { hover: n }) != match_compound(d, c, n, State {}) { return true }
+                    }
+                }
+            }
+            n = d.nodes[n.to_u64()].parent
+        }
+    }
+    false
+}
+
+/// A filter of the ancestors' tag, id and class names: rules that can't match are dropped without walking the tree
+@derive(Copy)
+pub struct Sieve { bits: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+
+@overflow(wrap)
+priv fn key_hash(kind: u8, s: str) -> u32 {
+    let h: u32 = 2166136261 ^ kind.to_u32()
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u32()) * 16777619 }
+    (h ^ (h >> 13)) & 1023
+}
+
+priv fn Sieve.set(mut f: Sieve, k: u32) { f.bits[(k >> 6).to_u64()] |= 1u64 << (k & 63).to_u64() }
+priv fn Sieve.has(f: Sieve, k: u32) -> bool { ((f.bits[(k >> 6).to_u64()] >> (k & 63).to_u64()) & 1) != 0 }
+
+/// Adds an element's names to the filter (for the filter its children get).
+pub fn Sieve.add(mut f: Sieve, node: crimson.dom.Node) {
+    f.set(key_hash(1, node.tag))
+    if !node.id.is_empty() { f.set(key_hash(2, node.id)) }
+    for c in node.classes { f.set(key_hash(3, c)) }
+    for i in 0..node.attrs.len() { f.set(key_hash(4, node.attrs[i].name)) }
+}
+
+/// Names a selector requires on ancestors; the rarer ones (id, class) first
+priv fn above_of(sel: Selector) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let tags: Vec<u32> = []
+    for i in 1..sel.parts.len() {
+        let up = match sel.combs[i - 1] { .Child | .Descendant => true, _ => false }
+        if !up { continue }
+        if !sel.parts[i].tag.is_empty() { tags.push(key_hash(1, sel.parts[i].tag)) }
+        for c in sel.parts[i].conds {
+            match c {
+                .Id(v) => out.push(key_hash(2, v)),
+                .Class(v) => out.push(key_hash(3, v)),
+                .Attr { name, op: _, value: _ } => { if name != "class" && name != "id" { out.push(key_hash(4, name)) } }
+                _ => {}
+            }
+        }
+    }
+    for x in tags { out.push(x) }
+    out
+}
+
+/// Ids listed as in :is(#a, #a *, #b): one must be on the element or an ancestor. Empty if there is an option without an id.
+priv fn ids_of(list: Vec<Selector>) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for q in list {
+        let mine: u32 = 1024
+        for i in 0..q.parts.len() {
+            if i > 0 { match q.combs[i - 1] { .Child | .Descendant => {}, _ => { break } } }
+            for c in q.parts[i].conds { match c {
+                .Id(v) => mine = key_hash(2, v),
+                _ => {}
+            } }
+        }
+        if mine == 1024 { return [] }
+        if !all.contains(mine) { all.push(mine) }
+    }
+    all
+}
+
+pub struct Env { width: f64, height: f64 }
+
+priv fn skip_ws(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && crimson.text.is_space(s.byte(i)) { i += 1 }
+    i
+}
+
+/// Replaces comments with a space.
+priv fn strip_comments(s: str) -> str {
+    if !s.contains("/*") { return "$s" }
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    loop {
+        let a = std.text.find_from(s, "/*", i) catch { _ => {
+            out.push(s[i..])
+            break
+        } }
+        out.push(s[i..a])
+        out.push(" ")
+        i = (std.text.find_from(s, "*/", a + 2) catch { _ => { break } }) + 2
+    }
+    out
+}
+
+/// From `from`, finds the first byte in `stops` at depth 0 (aware of quotes and brackets).
+priv fn scan(s: str, from: u64, stops: str) -> u64 {
+    let i = from
+    let depth: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if depth == 0 {
+            for k in 0..stops.len() {
+                if stops.byte(k) == c { return i }
+            }
+        }
+        if c == '"' || c == '\'' {
+            i += 1
+            while i < n && s.byte(i) != c && s.byte(i) != '\n' {
+                if s.byte(i) == '\\' { i += 1 }
+                i += 1
+            }
+        } else if c == '\\' {
+            i += 1
+        } else if c == '(' || c == '[' {
+            depth += 1
+        } else if (c == ')' || c == ']') && depth > 0 {
+            depth -= 1
+        }
+        i += 1
+    }
+    n
+}
+
+/// Splits at the byte `sep` at depth 0.
+pub fn split_top(s: str, sep: u8) -> Vec<str> from {} {
+    let stops = ""
+    std.text.push_byte(mut stops, sep)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        let e = scan(s, i, stops)
+        out.push(s[i..e].trim())
+        if e >= s.len() { break }
+        i = e + 1
+    }
+    out
+}
+
+/// Splits at spaces; what is inside brackets stays whole.
+pub fn split_ws(s: str) -> Vec<str> from {} {
+    let out: Vec<str> = []
+    let i = skip_ws(s, 0)
+    while i < s.len() {
+        let e = scan(s, i, " \n\t\r")
+        if e > i { out.push(s[i..e].clone()) }
+        i = skip_ws(s, std.num.max(e, i + 1))
+    }
+    out
+}
+
+pub fn parse_decls(s: str) -> Vec<Decl> {
+    let out: Vec<Decl> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let e = scan(s, i, ";")
+        let part = s[i..e]
+        let c = scan(part, 0, ":")
+        if c < part.len() {
+            let raw = part[..c].trim()
+            let name = if raw.starts_with("--") { raw.clone() } else { crimson.text.lower(raw) }
+            let value = part[c + 1..].trim()
+            let important = false
+            if value.len() >= 10 && value.byte(value.len() - 1) == 't' {
+                let bang = std.text.rfind(value, "!") catch { _ => value.len() }
+                if bang < value.len() && crimson.text.eq_ci(value[bang + 1..].trim(), "important") {
+                    value = value[..bang].trim()
+                    important = true
+                }
+            }
+            if !name.is_empty() && !value.is_empty() { expand(mut out, name, value, important) }
+        }
+        i = e + 1
+    }
+    out
+}
+
+priv fn put(mut out: Vec<Decl>, name: str, value: str, important: bool) {
+    out.push(Decl { name: name.clone(), value: value.clone(), important })
+}
+
+/// Expands the four-sided shorthands; the others are resolved while computing.
+priv fn expand(mut out: Vec<Decl>, name: str, value: str, important: bool) {
+    match name {
+        "margin" | "padding" | "border-width" | "border-color" | "border-style" | "inset" => {
+            if value.contains("var(") {
+                put(mut out, name, value, important)
+                return
+            }
+            let v = split_ws(value)
+            if v.is_empty() || v.len() > 4 { return }
+            let t = v[0].clone()
+            let r = if v.len() > 1 { v[1].clone() } else { t.clone() }
+            let b = if v.len() > 2 { v[2].clone() } else { t.clone() }
+            let l = if v.len() > 3 { v[3].clone() } else { r.clone() }
+            let sides: Vec<str> = ["top", "right", "bottom", "left"]
+            let vals: Vec<str> = [t, r, b, l]
+            for k in 0..4 {
+                let full = match name {
+                    "margin" => "margin-${sides[k]}",
+                    "padding" => "padding-${sides[k]}",
+                    "inset" => sides[k].clone(),
+                    _ => "border-${sides[k]}-${name[7..]}",
+                }
+                put(mut out, full, vals[k], important)
+            }
+        }
+        "margin-inline" | "padding-inline" | "margin-block" | "padding-block" => {
+            let v = split_ws(value)
+            if v.is_empty() { return }
+            let z = if v.len() > 1 { v[1].clone() } else { v[0].clone() }
+            let base = if name.starts_with("margin") { "margin" } else { "padding" }
+            let inl = name.ends_with("inline")
+            put(mut out, if inl { "$base-left" } else { "$base-top" }, v[0], important)
+            put(mut out, if inl { "$base-right" } else { "$base-bottom" }, z, important)
+        }
+        "border-block" | "border-inline" => {
+            let inl = name.ends_with("inline")
+            put(mut out, if inl { "border-left" } else { "border-top" }, value, important)
+            put(mut out, if inl { "border-right" } else { "border-bottom" }, value, important)
+        }
+        "border-block-start" => put(mut out, "border-top", value, important),
+        "border-block-end" => put(mut out, "border-bottom", value, important),
+        "border-inline-start" => put(mut out, "border-left", value, important),
+        "border-inline-end" => put(mut out, "border-right", value, important),
+        "min-inline-size" => put(mut out, "min-width", value, important),
+        "min-block-size" => put(mut out, "min-height", value, important),
+        "max-block-size" => put(mut out, "max-height", value, important),
+        "margin-inline-start" => put(mut out, "margin-left", value, important),
+        "margin-inline-end" => put(mut out, "margin-right", value, important),
+        "padding-inline-start" => put(mut out, "padding-left", value, important),
+        "padding-inline-end" => put(mut out, "padding-right", value, important),
+        "margin-block-start" => put(mut out, "margin-top", value, important),
+        "margin-block-end" => put(mut out, "margin-bottom", value, important),
+        "inset-inline-start" => put(mut out, "left", value, important),
+        "inset-inline-end" => put(mut out, "right", value, important),
+        "inline-size" => put(mut out, "width", value, important),
+        "block-size" => put(mut out, "height", value, important),
+        "max-inline-size" => put(mut out, "max-width", value, important),
+        "word-wrap" => put(mut out, "overflow-wrap", value, important),
+        "grid-gap" => put(mut out, "gap", value, important),
+        "text-decoration-line" => put(mut out, "text-decoration", value, important),
+        _ => put(mut out, name, value, important),
+    }
+}
+
+// ---------------------------------------------------------------- selectors
+
+priv fn ident_byte(c: u8) -> bool {
+    crimson.text.is_alpha(c) || crimson.text.is_digit(c) || c == '-' || c == '_' || c >= 128 || c == '\\'
+}
+
+/// Reads an identifier; decodes escapes such as `\:`.
+priv fn ident(s: str, mut i: u64) -> str {
+    let out = ""
+    let a = i
+    let esc = false
+    while i < s.len() && ident_byte(s.byte(i)) {
+        if s.byte(i) == '\\' {
+            if !esc { out = s[a..i].clone() }
+            esc = true
+            i += 1
+            if i < s.len() {
+                let h = i
+                let v: u32 = 0
+                while i < s.len() && i - h < 6 && hex_digit(s.byte(i)) < 16 {
+                    v = v * 16 + hex_digit(s.byte(i)).to_u32()
+                    i += 1
+                }
+                if i > h {
+                    std.text.push_scalar(mut out, if v == 0 || v > 0x10ffff || (v >= 0xd800 && v < 0xe000) { 0xfffd } else { v })
+                    if i < s.len() && s.byte(i) == ' ' { i += 1 }
+                } else if s.byte(i) < 128 {
+                    std.text.push_byte(mut out, s.byte(i))
+                    i += 1
+                }
+            }
+        } else {
+            let b = i
+            while i < s.len() && ident_byte(s.byte(i)) && s.byte(i) != '\\' { i += 1 }
+            if esc { out.push(s[b..i]) }
+        }
+    }
+    if esc { out } else { s[a..i].clone() }
+}
+
+pub fn hex_digit(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    let l = crimson.text.lower_byte(c)
+    if l >= 'a' && l <= 'f' { l - 'a' + 10 } else { 99 }
+}
+
+priv fn parse_nth(raw: str, last: bool, of_type: bool) -> Cond {
+    let t = crimson.text.lower(raw.replace(" ", ""))
+    if t == "odd" { return .Nth { a: 2, b: 1, last, of_type } }
+    if t == "even" { return .Nth { a: 2, b: 0, last, of_type } }
+    let at = t.find("n") catch { _ => {
+        let (v, used) = crimson.text.number(t, 0)
+        return if used == 0 { .Never } else { .Nth { a: 0, b: v.to_i64(), last, of_type } }
+    } }
+    let head = t[..at]
+    let a: i64 = if head == "" || head == "+" { 1 } else if head == "-" { -1 } else {
+        let (v, _) = crimson.text.number(head, 0)
+        v.to_i64()
+    }
+    let (b, _) = crimson.text.number(t, at + 1)
+    .Nth { a, b: b.to_i64(), last, of_type }
+}
+
+/// A comma-separated selector list; selectors we don't understand are skipped.
+pub fn parse_selectors(s: str) -> Vec<Selector> {
+    let out: Vec<Selector> = []
+    for part in split_top(s, ',') {
+        if parse_selector(part) is .Some(x) { out.push(x) }
+    }
+    out
+}
+
+priv fn parse_selector(s: str) -> Option<Selector> {
+    if s.is_empty() { return .None }
+    let parts: Vec<Compound> = []
+    let combs: Vec<Comb> = []
+    let ids: u32 = 0
+    let cls: u32 = 0
+    let tags: u32 = 0
+    let pseudo = ""
+    let cur = Compound {}
+    let started = false
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if crimson.text.is_space(c) || c == '>' || c == '+' || c == '~' {
+            let comb = Comb.Descendant
+            while i < n && (crimson.text.is_space(s.byte(i)) || s.byte(i) == '>' || s.byte(i) == '+' || s.byte(i) == '~') {
+                if s.byte(i) == '>' { comb = .Child }
+                if s.byte(i) == '+' { comb = .Adjacent }
+                if s.byte(i) == '~' { comb = .Sibling }
+                i += 1
+            }
+            if i >= n { break }
+            if !started { return .None }
+            parts.push(move cur)
+            cur = Compound {}
+            started = false
+            combs.push(comb)
+            continue
+        }
+        started = true
+        if c == '*' {
+            i += 1
+        } else if c == '#' {
+            i += 1
+            let a = i
+            let v = ident(s, mut i)
+            if i == a { return .None }
+            cur.conds.push(.Id(v))
+            ids += 1
+        } else if c == '.' {
+            i += 1
+            let a = i
+            let v = ident(s, mut i)
+            if i == a { return .None }
+            cur.conds.push(.Class(v))
+            cls += 1
+        } else if c == '[' {
+            let e = scan(s, i + 1, "]")
+            if e >= n { return .None }
+            cur.conds.push(parse_attr(s[i + 1..e]))
+            cls += 1
+            i = e + 1
+        } else if c == ':' {
+            i += 1
+            let element = i < n && s.byte(i) == ':'
+            if element { i += 1 }
+            let name = crimson.text.lower(ident(s, mut i))
+            let arg = ""
+            if i < n && s.byte(i) == '(' {
+                let e = scan(s, i + 1, ")")
+                arg = s[i + 1..e].trim()
+                i = std.num.min(e + 1, n)
+            }
+            if name == "placeholder" || name == "-webkit-input-placeholder" || name == "-moz-placeholder" || name == "-ms-input-placeholder" {
+                pseudo = "placeholder"
+                tags += 1
+                continue
+            }
+            if element || name == "before" || name == "after" || name == "first-line" || name == "first-letter" {
+                if name != "before" && name != "after" { return .None }
+                pseudo = name
+                tags += 1
+                continue
+            }
+            if name != "where" && name != "is" && name != "not" && name != "has" { cls += 1 }
+            match name {
+                "root" => cur.conds.push(.Root),
+                "empty" => cur.conds.push(.Empty),
+                "link" | "any-link" => cur.conds.push(.Link),
+                "hover" => cur.conds.push(.Hover),
+                "focus" | "focus-visible" | "focus-within" => cur.conds.push(.Focus),
+                "checked" => cur.conds.push(.Checked),
+                "disabled" => cur.conds.push(.Disabled),
+                "enabled" => cur.conds.push(.Not([Selector { parts: [Compound { conds: [.Disabled] }] }])),
+                "first-child" => cur.conds.push(.Nth { a: 0, b: 1, last: false, of_type: false }),
+                "last-child" => cur.conds.push(.Nth { a: 0, b: 1, last: true, of_type: false }),
+                "only-child" => {
+                    cur.conds.push(.Nth { a: 0, b: 1, last: false, of_type: false })
+                    cur.conds.push(.Nth { a: 0, b: 1, last: true, of_type: false })
+                }
+                "first-of-type" => cur.conds.push(.Nth { a: 0, b: 1, last: false, of_type: true }),
+                "last-of-type" => cur.conds.push(.Nth { a: 0, b: 1, last: true, of_type: true }),
+                "nth-child" => cur.conds.push(parse_nth(arg, false, false)),
+                "nth-last-child" => cur.conds.push(parse_nth(arg, true, false)),
+                "nth-of-type" => cur.conds.push(parse_nth(arg, false, true)),
+                "nth-last-of-type" => cur.conds.push(parse_nth(arg, true, true)),
+                "-crimson-scope" => cur.conds.push(.Scope),
+                "has" => {
+                    let inner: Vec<Selector> = []
+                    let best: u32 = 0
+                    for q in split_top(arg, ',') {
+                        let t = q.trim()
+                        if t.is_empty() { continue }
+                        let join = if t.starts_with(">") || t.starts_with("+") || t.starts_with("~") { "" } else { " " }
+                        if parse_selector(":-crimson-scope$join$t") is .Some(x) {
+                            best = std.num.max(best, x.spec - 256)
+                            inner.push(move x)
+                        }
+                    }
+                    ids += best / 65536
+                    cls += (best / 256) % 256
+                    tags += best % 256
+                    cur.conds.push(.Has(move inner))
+                }
+                "not" | "is" | "where" | "matches" => {
+                    let inner = parse_selectors(arg)
+                    let best: u32 = 0
+                    for x in inner { best = std.num.max(best, x.spec) }
+                    if name != "where" {
+                        ids += best / 65536
+                        cls += (best / 256) % 256
+                        tags += best % 256
+                    }
+                    cur.conds.push(if name == "not" { .Not(move inner) } else { .Is(move inner) })
+                }
+                _ => cur.conds.push(.Never),
+            }
+        } else if ident_byte(c) {
+            let a = i
+            cur.tag = crimson.text.lower(ident(s, mut i))
+            if i == a { return .None }
+            tags += 1
+        } else {
+            return .None
+        }
+    }
+    parts.push(move cur)
+    // order right to left
+    let rp: Vec<Compound> = []
+    while (try parts.pop()).ok() is .Some(x) { rp.push(x) }
+    let rc: Vec<Comb> = []
+    while (try combs.pop()).ok() is .Some(x) { rc.push(x) }
+    let spec = std.num.min(ids, 255) * 65536 + std.num.min(cls, 255) * 256 + std.num.min(tags, 255)
+    .Some(Selector { parts: move rp, combs: move rc, spec, pseudo })
+}
+
+priv fn parse_attr(raw: str) -> Cond {
+    let s = raw.trim()
+    let eq = s.find("=") catch { _ => return .Attr { name: crimson.text.lower(s), op: 0, value: "" } }
+    let op: u8 = 1
+    let ne = eq
+    if eq > 0 {
+        let k = match s.byte(eq - 1) { '~' => 2u8, '|' => 3u8, '^' => 4u8, '$' => 5u8, '*' => 6u8, _ => 1u8 }
+        op = k
+        if k != 1 { ne = eq - 1 }
+    }
+    let v = s[eq + 1..].trim()
+    if v.len() >= 2 && (v.byte(0) == '"' || v.byte(0) == '\'') {
+        let e = scan(v[1..], 0, v[..1])
+        // scan could take the quote for the start of a string; look for the first closing one directly
+        let close = std.text.find_from(v, v[..1], 1) catch { _ => std.num.min(e, v.len()) }
+        v = v[1..std.num.max(close, 1)].clone()
+    } else if v.ends_with(" i") {
+        v = v[..v.len() - 2].trim()
+    }
+    .Attr { name: crimson.text.lower(s[..ne].trim()), op, value: v }
+}
+
+// ---------------------------------------------------------------- style sheet
+
+/// A layer's order; it is created where it is first seen.
+priv fn Sheet.layer_of(mut sh: Sheet, name: str) -> u32 {
+    if !name.is_empty() { for i in 0..sh.layers.len() { if sh.layers[i] == name { return i.to_u32() } } }
+    sh.layers.push("$name")
+    (sh.layers.len() - 1).to_u32()
+}
+
+priv fn Index.put(mut x: Index, move id: str, move class: str, move tag: str, move name: str, q: Cand) {
+    if !id.is_empty() {
+        x.by_id.push_entry(move id, q)
+    } else if !class.is_empty() {
+        x.by_class.push_entry(move class, q)
+    } else if !tag.is_empty() {
+        x.by_tag.push_entry(move tag, q)
+    } else if !name.is_empty() {
+        x.by_attr.push_entry(move name, q)
+    } else {
+        x.any.push(q)
+    }
+}
+
+priv fn Sheet.add_rule(mut sh: Sheet, move sel: Selector, block: u32) {
+    let k = sh.rules.len().to_u32()
+    let key_id = ""
+    let key_class = ""
+    let key_attr = ""
+    let group: u32 = 64
+    for c in sel.parts[0].conds {
+        match c {
+            .Id(v) => key_id = v.clone(),
+            .Class(v) => key_class = v.clone(),
+            .Attr { name, op: _, value: _ } => key_attr = name.clone(),
+            .Is(l) => {
+                let ids = ids_of(l)
+                if !ids.is_empty() {
+                    let g = sh.groups.len()
+                    for i in 0..sh.groups.len() { if sh.groups[i] == ids { g = i } }
+                    if g == sh.groups.len() && g < 64 { sh.groups.push(move ids) }
+                    if g < 64 { group = g.to_u32() }
+                }
+            }
+            _ => {}
+        }
+    }
+    let above = above_of(sel)
+    let q = Cand { rule: k, c: group }
+    if above.len() > 0 { q.a = above[0] }
+    if above.len() > 1 { q.b = above[1] }
+    let tag = sel.parts[0].tag.clone()
+    if sel.pseudo.is_empty() { sh.own.put(move key_id, move key_class, move tag, move key_attr, q) } else { sh.side.put(move key_id, move key_class, move tag, move key_attr, q) }
+    let has = false
+    for c in sel.parts { for x in c.conds { match x {
+        .Has(_) => has = true,
+        _ => {}
+    } } }
+    if hovery(sel) {
+        sh.has_hover = true
+        sh.hovers.push(k)
+    }
+    sh.rules.push(Rule { sel: move sel, block, order: k, layer: sh.layer, has })
+}
+
+/// Adds rules to the page; @import addresses go into `imports`.
+pub fn Sheet.add_css(mut sh: Sheet, css: str, env: Env, mut imports: Vec<str>) {
+    let s = strip_comments(css)
+    sh.add_rules(s, env, mut imports, "", 0)
+}
+
+priv fn block_end(s: str, open: u64) -> u64 {
+    let depth: u64 = 0
+    let i = open
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' || c == '\'' {
+            i += 1
+            while i < s.len() && s.byte(i) != c && s.byte(i) != '\n' {
+                if s.byte(i) == '\\' { i += 1 }
+                i += 1
+            }
+        } else if c == '\\' {
+            i += 1
+        } else if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    s.len()
+}
+
+/// `parent`: the outer selector in CSS nesting.
+priv fn Sheet.add_rules(mut sh: Sheet, s: str, env: Env, mut imports: Vec<str>, parent: str, depth: u32) {
+    if depth > 12 { return }
+    let i: u64 = 0
+    let n = s.len()
+    let own = ""
+    while i < n {
+        i = skip_ws(s, i)
+        if i >= n { break }
+        if s.byte(i) == '}' || s.byte(i) == ';' {
+            i += 1
+            continue
+        }
+        if std.text.matches_at(s, i, "<!--") || std.text.matches_at(s, i, "-->") {
+            i += if s.byte(i) == '<' { 4 } else { 3 }
+            continue
+        }
+        let e = scan(s, i, "{;}")
+        if e >= n || s.byte(e) == ';' || s.byte(e) == '}' {
+            let stmt = s[i..std.num.min(e, n)].trim()
+            if crimson.text.at_ci(stmt, 0, "@import") {
+                if import_url(stmt) is .Some(u) { imports.push(u) }
+            } else if crimson.text.at_ci(stmt, 0, "@layer") {
+                for x in split_top(stmt[6..], ',') { let _ = sh.layer_of(x.trim()) }
+            } else if !parent.is_empty() && !stmt.starts_with("@") {
+                own.push(stmt)
+                own.push(";")
+            }
+            i = e + 1
+            continue
+        }
+        let head = s[i..e].trim()
+        let close = block_end(s, e)
+        let body = s[e + 1..std.num.max(close, e + 1)]
+        i = close + 1
+        if head.starts_with("@") {
+            let sp = scan(head, 0, " \t\n(")
+            let name = crimson.text.lower(head[..sp])
+            let cond = head[sp..].trim()
+            match name {
+                "@media" => if media(cond, env) { sh.add_rules(at_body(body, parent), env, mut imports, parent, depth + 1) },
+                // Approximate: the window width instead of the container width; style queries are ignored
+                "@container" => {
+                    let from = cond.find("(") catch { _ => cond.len() }
+                    let ask = cond[from..]
+                    if from < cond.len() && !cond.contains("style(") && !cond.contains("scroll-state(") && !cond.starts_with("not") && media(ask, env) { sh.add_rules(at_body(body, parent), env, mut imports, parent, depth + 1) }
+                }
+                "@supports" => if supports(cond) { sh.add_rules(at_body(body, parent), env, mut imports, parent, depth + 1) },
+                "@font-face" => if font_face(body) is .Some(x) { sh.faces.push(x) },
+                "@layer" => {
+                    let keep = sh.layer
+                    let name_ = if keep == 0xffffffff { "$cond" } else { "${sh.layers[keep.to_u64()]}.$cond" }
+                    sh.layer = sh.layer_of(name_)
+                    sh.add_rules(at_body(body, parent), env, mut imports, parent, depth + 1)
+                    sh.layer = keep
+                }
+                "@scope" => sh.add_rules(body, env, mut imports, parent, depth + 1),
+                _ => {}
+            }
+            continue
+        }
+        let full = if parent.is_empty() { head.clone() } else { nest(parent, head) }
+        if body.contains("{") {
+            sh.add_rules(body, env, mut imports, full, depth + 1)
+        } else {
+            sh.add_block(full, body)
+        }
+    }
+    if !own.is_empty() { sh.add_block(parent, own) }
+}
+
+priv fn weight_of(v: str, fallback: u32) -> u32 {
+    match v { "normal" => 400, "bold" => 700, _ => { let (n, used) = crimson.text.number(v, 0)
+        if used > 0 { n.to_u32() } else { fallback } } }
+}
+
+/// "U+0-7F, U+11?" -> ranges
+priv fn ranges_of(v: str) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for part in split_top(v, ',') {
+        let t = part.trim()
+        if t.len() < 3 { continue }
+        let lo: u32 = 0
+        let hi: u32 = 0
+        let second = false
+        let n: u64 = 0
+        for i in 2..t.len() {
+            let c = t.byte(i)
+            if c == '-' {
+                second = true
+                hi = 0
+                n = 0
+                continue
+            }
+            n += 1
+            if n > 6 { break }
+            let a: u32 = if c == '?' { 0 } else { hex_digit(c).to_u32() & 15 }
+            let b: u32 = if c == '?' { 15 } else { a }
+            if !second { lo = (lo << 4) | a }
+            hi = (hi << 4) | b
+        }
+        out.push((lo, hi))
+    }
+    out
+}
+
+priv fn font_face(body: str) -> Option<FontFace> {
+    let f = FontFace { family: "", url: "" }
+    let best: u32 = 0
+    for d in parse_decls(body) {
+        match d.name {
+            "font-family" => { f.family = crimson.text.lower(d.value.replace("\"", "").replace("'", "").trim()) }
+            "font-style" => { f.italic = d.value.starts_with("italic") || d.value.starts_with("oblique") }
+            "font-weight" => {
+                let w = split_ws(d.value)
+                f.weight = weight_of(w[0], 400)
+                f.weight_hi = if w.len() > 1 { weight_of(w[1], f.weight) } else { f.weight }
+            }
+            "unicode-range" => { f.ranges = ranges_of(d.value) }
+            "src" => for part in split_top(d.value, ',') {
+                let t = crimson.text.lower(part)
+                let rank: u32 = if t.contains("woff2") { 3 } else if t.contains("woff") { 2 } else if t.contains("truetype") || t.contains("opentype") || t.contains(".ttf") || t.contains(".otf") { 1 } else { 0 }
+                if rank > best && t.trim().starts_with("url(") {
+                    if url_of(part) is .Some(u) {
+                        best = rank
+                        f.url = u
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    if f.url.is_empty() || f.family.is_empty() { .None } else { .Some(f) }
+}
+
+priv fn at_body(body: str, parent: str) -> str from {} { let _ = parent; "$body" }
+
+priv fn nest(parent: str, head: str) -> str from {} {
+    let out: Vec<str> = []
+    for h in split_top(head, ',') {
+        for p in split_top(parent, ',') {
+            out.push(if h.contains("&") { h.replace("&", p) } else { "$p $h" })
+        }
+    }
+    std.text.join(out, ",")
+}
+
+priv fn Sheet.add_block(mut sh: Sheet, head: str, body: str) {
+    let decls = parse_decls(body)
+    if decls.is_empty() { return }
+    let sels = parse_selectors(head)
+    if sels.is_empty() { return }
+    let b = sh.blocks.len().to_u32()
+    sh.blocks.push(move decls)
+    for x in move sels { sh.add_rule(move x, b) }
+}
+
+priv fn import_url(stmt: str) -> Option<str> from {} {
+    let s = stmt[7..].trim()
+    if s.contains("print") { return .None }
+    url_of(s)
+}
+
+/// Extracts the address from `url("x")` or `"x"`.
+pub fn url_of(s: str) -> Option<str> from {} {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    if crimson.text.at_ci(t, 0, "url(") {
+        let e = scan(t, 4, ")")
+        t = t[4..e].trim()
+        if t.is_empty() { return .None }
+    }
+    let q = t.byte(0)
+    if q == '"' || q == '\'' {
+        let e = std.text.find_from(t, t[..1], 1) catch { _ => t.len() }
+        return .Some(t[1..e].clone())
+    }
+    .Some(t.clone())
+}
+
+priv fn supports(c: str) -> bool {
+    let t = crimson.text.lower(c)
+    let u = t.trim()
+    if u.starts_with("not") && u.len() > 3 && (u.byte(3) == ' ' || u.byte(3) == '(') { return !u.contains("selector(") && !supports(u[3..]) }
+    // "and" and "or" outside brackets
+    let all = joined(u, "and")
+    if all.len() > 1 {
+        for x in all { if !supports(x) { return false } }
+        return true
+    }
+    let any = joined(u, "or")
+    if any.len() > 1 {
+        for x in any { if supports(x) { return true } }
+        return false
+    }
+    if u.starts_with("(") && u.ends_with(")") && scan(u, 1, ")") + 1 == u.len() { return supports(u[1..u.len() - 1]) }
+    if u.starts_with("-webkit-mask") { return true }
+    !(u.contains("backdrop-filter") || u.contains("subgrid") || u.contains("-webkit-") || u.contains("anchor-name") || u.contains("position-anchor") || u.contains("anchor(") || u.contains("selector("))
+}
+
+/// Splits text at the standalone words `word` outside brackets.
+priv fn joined(s: str, word: str) -> Vec<str> {
+    let out: Vec<str> = [""]
+    for w in split_ws(s) {
+        if w == word { out.push("") } else {
+            let k = out.len() - 1
+            if !out[k].is_empty() { out[k].push(" ") }
+            out[k].push(w)
+        }
+    }
+    out
+}
+
+test "supports: and, or, not and nested brackets" {
+    assert supports("(display: grid)") && !supports("not (display: grid)")
+    assert supports("(-webkit-mask-image:none) or (mask-image:none)") && !supports("not ((-webkit-mask-image:none) or (mask-image:none))")
+    assert !supports("(display:grid) and (backdrop-filter: blur(2px))") && supports("(display:grid) or (backdrop-filter: blur(2px))")
+    assert !supports("selector(:has(a))") && !supports("not selector(:has(a))") && !supports("(-webkit-touch-callout: none)")
+}
+
+/// Media query: screen, width/height ranges, light theme.
+pub fn media(q: str, env: Env) -> bool {
+    if q.is_empty() { return true }
+    for part in split_top(crimson.text.lower(q), ',') {
+        if media_one(part, env) { return true }
+    }
+    false
+}
+
+priv fn media_one(q: str, env: Env) -> bool {
+    let s = q.trim()
+    let neg = false
+    if s.starts_with("not ") {
+        neg = true
+        s = s[4..].trim()
+    }
+    let ok = true
+    for w in split_ws(s) {
+        if w == "and" || w == "only" || w == "screen" || w == "all" { continue }
+        if w == "print" || w == "speech" || w == "tty" {
+            ok = false
+            continue
+        }
+        if w == "or" {
+            if ok { break }
+            ok = true
+            continue
+        }
+        if w.starts_with("(") && w.len() >= 2 {
+            if !feature(w[1..w.len() - 1].trim(), env) { ok = false }
+        }
+    }
+    ok != neg
+}
+
+priv fn media_px(s: str) -> f64 {
+    let t = s.trim()
+    if t.starts_with("calc(") && t.len() > 6 { t = t[5..t.len() - 1].trim() }
+    let (v, used) = crimson.text.number(t, 0)
+    if t[used..].starts_with("em") || t[used..].starts_with("rem") { v * 16.0 } else { v }
+}
+
+priv fn feature(f: str, env: Env) -> bool {
+    if f.starts_with("(") { return media_one(f, env) }
+    if f.starts_with("not ") { return !media_one(f[4..], env) }
+    if f.contains(" and ") { return media_one(f, env) }
+    let c = scan(f, 0, ":")
+    if c < f.len() {
+        let name = f[..c].trim()
+        let v = f[c + 1..].trim()
+        return match name {
+            "min-width" | "min-device-width" => env.width >= media_px(v),
+            "max-width" | "max-device-width" => env.width <= media_px(v),
+            "min-height" => env.height >= media_px(v),
+            "max-height" => env.height <= media_px(v),
+            "prefers-color-scheme" => v == "light",
+            "prefers-reduced-motion" => v == "no-preference",
+            "orientation" => (v == "landscape") == (env.width >= env.height),
+            "hover" | "any-hover" => v == "hover",
+            "pointer" | "any-pointer" => v == "fine",
+            "scripting" => v == "none",
+            "min-resolution" | "-webkit-min-device-pixel-ratio" => media_px(v) <= 1.0,
+            "max-resolution" => media_px(v) >= 1.0,
+            _ => false,
+        }
+    }
+    // range syntax: (width >= 600px), (400px <= width < 700px)
+    let toks = split_ws(f.replace(">=", " G ").replace("<=", " L ").replace(">", " g ").replace("<", " l "))
+    if toks.len() < 3 { return f == "color" || f == "hover" }
+    let k: u64 = 0
+    while k + 2 < toks.len() {
+        let a = range_side(toks[k], env)
+        let b = range_side(toks[k + 2], env)
+        let ok = match toks[k + 1] { "G" => a >= b, "L" => a <= b, "g" => a > b, "l" => a < b, _ => false }
+        if !ok { return false }
+        k += 2
+    }
+    true
+}
+
+priv fn range_side(s: str, env: Env) -> f64 {
+    match s { "width" => env.width, "height" => env.height, _ => media_px(s) }
+}
+
+// ---------------------------------------------------------------- matching
+
+/// Pointer and focus state; `hover` is the element under the pointer.
+@derive(Copy)
+/// scope: the starting element inside :has(); lax: :has() conditions are not tested yet
+pub struct State { hover: u32 = 0xffffffff, focus: u32 = 0xffffffff, scope: u32 = 0xffffffff, lax: bool = false }
+
+priv fn is_tag(d: crimson.dom.Doc, n: u32) -> bool { !d.nodes[n.to_u64()].tag.is_empty() }
+
+priv fn nth_ok(d: crimson.dom.Doc, n: u32, a: i64, b: i64, last: bool, of_type: bool) -> bool {
+    let p = d.nodes[n.to_u64()].parent
+    if p == crimson.dom.NONE { return true }
+    let k: i64 = 0
+    let seen = false
+    let kids = d.nodes[p.to_u64()].kids.view_of()
+    for x in kids {
+        if x == n {
+            seen = true
+            if !last {
+                k += 1
+                break
+            }
+        }
+        let node = d.nodes[x.to_u64()]
+        if node.tag.is_empty() { continue }
+        if of_type && node.tag != d.nodes[n.to_u64()].tag { continue }
+        if !last || seen { k += 1 }
+    }
+    let diff = k - b
+    if a == 0 { return diff == 0 }
+    diff % a == 0 && diff / a >= 0
+}
+
+pub fn matches(d: crimson.dom.Doc, sel: Selector, n: u32, st: State) -> bool { match_from(d, sel, 0, n, st) }
+
+priv fn match_from(d: crimson.dom.Doc, sel: Selector, part: u64, n: u32, st: State) -> bool {
+    if !match_compound(d, sel.parts[part], n, st) { return false }
+    if part + 1 >= sel.parts.len() { return true }
+    let parent = d.nodes[n.to_u64()].parent
+    match sel.combs[part] {
+        .Child => parent != crimson.dom.NONE && match_from(d, sel, part + 1, parent, st),
+        .Descendant => {
+            let p = parent
+            while p != crimson.dom.NONE {
+                if match_from(d, sel, part + 1, p, st) { return true }
+                p = d.nodes[p.to_u64()].parent
+            }
+            false
+        }
+        .Adjacent => {
+            let prev = prev_tag(d, n)
+            prev != crimson.dom.NONE && match_from(d, sel, part + 1, prev, st)
+        }
+        .Sibling => {
+            let q = prev_tag(d, n)
+            while q != crimson.dom.NONE {
+                if match_from(d, sel, part + 1, q, st) { return true }
+                q = prev_tag(d, q)
+            }
+            false
+        }
+    }
+}
+
+priv fn prev_tag(d: crimson.dom.Doc, n: u32) -> u32 {
+    let p = d.nodes[n.to_u64()].parent
+    if p == crimson.dom.NONE { return crimson.dom.NONE }
+    let prev = crimson.dom.NONE
+    for x in d.nodes[p.to_u64()].kids {
+        if x == n { return prev }
+        if is_tag(d, x) { prev = x }
+    }
+    crimson.dom.NONE
+}
+
+priv fn within(d: crimson.dom.Doc, n: u32, inner: u32) -> bool {
+    let c = inner
+    while c != crimson.dom.NONE {
+        if c == n { return true }
+        c = d.nodes[c.to_u64()].parent
+    }
+    false
+}
+
+priv fn match_compound(d: crimson.dom.Doc, c: Compound, n: u32, st: State) -> bool {
+    let node = d.nodes[n.to_u64()]
+    if !c.tag.is_empty() && c.tag != node.tag { return false }
+    for x in c.conds {
+        let ok = match x {
+            .Id(v) => node.id == v,
+            .Class(v) => node.classes.contains(v),
+            .Attr { name, op, value } => match_attr(d, n, name, op, value),
+            .Nth { a, b, last, of_type } => nth_ok(d, n, a, b, last, of_type),
+            .Not(list) => !any_match(d, list, n, State { hover: st.hover, focus: st.focus, scope: st.scope }),
+            .Has(list) => st.lax || has_match(d, list, n, st),
+            .Scope => st.scope == n,
+            .Is(list) => any_match(d, list, n, st),
+            .Root => node.parent == crimson.dom.NONE,
+            .Empty => node.kids.is_empty(),
+            .Link => node.tag == "a" && d.has(n, "href"),
+            .Hover => st.hover != crimson.dom.NONE && within(d, n, st.hover),
+            .Focus => st.focus == n,
+            .Checked => d.has(n, "checked") || d.has(n, "selected"),
+            .Disabled => d.has(n, "disabled"),
+            .Never => false,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// :has(): does anything below the element (for + and ~, among the following siblings) match?
+priv fn has_match(d: crimson.dom.Doc, list: Vec<Selector>, n: u32, st: State) -> bool {
+    let q = State { hover: st.hover, focus: st.focus, scope: n }
+    for i in 0..list.len() {
+        if list[i].combs.is_empty() { continue }
+        let beside = match list[i].combs[list[i].combs.len() - 1] { .Adjacent | .Sibling => true, _ => false }
+        if !beside {
+            if below(d, list[i], n, q) { return true }
+            continue
+        }
+        let p = d.nodes[n.to_u64()].parent
+        if p == crimson.dom.NONE { continue }
+        let past = false
+        for x in d.nodes[p.to_u64()].kids {
+            if past && is_tag(d, x) && (match_from(d, list[i], 0, x, q) || below(d, list[i], x, q)) { return true }
+            if x == n { past = true }
+        }
+    }
+    false
+}
+
+priv fn below(d: crimson.dom.Doc, sel: Selector, n: u32, st: State) -> bool {
+    for x in d.nodes[n.to_u64()].kids {
+        if is_tag(d, x) && (match_from(d, sel, 0, x, st) || below(d, sel, x, st)) { return true }
+    }
+    false
+}
+
+priv fn any_match(d: crimson.dom.Doc, list: Vec<Selector>, n: u32, st: State) -> bool {
+    for i in 0..list.len() {
+        if match_from(d, list[i], 0, n, st) { return true }
+    }
+    false
+}
+
+priv fn match_attr(d: crimson.dom.Doc, n: u32, name: str, op: u8, value: str) -> bool {
+    let node = d.nodes[n.to_u64()]
+    for i in 0..node.attrs.len() {
+        if node.attrs[i].name != name { continue }
+        let v = node.attrs[i].value
+        return match op {
+            0 => true,
+            1 => v == value || ((name == "type" || name == "dir") && crimson.text.eq_ci(v, value)),
+            2 => crimson.text.words(v).contains(value),
+            3 => v == value || (v.starts_with(value) && v.len() > value.len() && v.byte(value.len()) == '-'),
+            4 => !value.is_empty() && v.starts_with(value),
+            5 => !value.is_empty() && v.ends_with(value),
+            _ => !value.is_empty() && v.contains(value),
+        }
+    }
+    false
+}
+
+@derive(Copy)
+pub struct Hit { spec: u32, order: u32, block: u32, layer: u32 }
+
+/// Rule blocks that match a node, in order of precedence. `pseudo`: "", "before", "after".
+pub fn Sheet.collect(sh: Sheet, d: crimson.dom.Doc, n: u32, st: State, pseudo: str, up: Sieve) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let node = d.nodes[n.to_u64()]
+    if pseudo.is_empty() { sh.look(sh.own, d, n, node, st, pseudo, up, mut out) } else { sh.look(sh.side, d, n, node, st, pseudo, up, mut out) }
+    if out.len() > 1 { out.sort_by { a, b => if a.layer != b.layer { a.layer.cmp(b.layer) } else if a.spec != b.spec { a.spec.cmp(b.spec) } else { a.order.cmp(b.order) } } }
+    out
+}
+
+priv fn Sheet.look(sh: Sheet, x: Index, d: crimson.dom.Doc, n: u32, node: crimson.dom.Node, st: State, pseudo: str, up: Sieve, mut out: Vec<Hit>) {
+    let here: u64 = 0
+    for g in 0..sh.groups.len() { for q in sh.groups[g] { if up.has(q) || (!node.id.is_empty() && key_hash(2, node.id) == q) { here |= 1u64 << g } } }
+    if x.by_attr.len() > 0 { for i in 0..node.attrs.len() {
+        if x.by_attr.get_view_str(node.attrs[i].name) is .Some(v) { sh.try_all(d, n, st, pseudo, up, here, v.view_of(), mut out) }
+    } }
+    if !node.id.is_empty() {
+        if x.by_id.get_view_str(node.id) is .Some(v) { sh.try_all(d, n, st, pseudo, up, here, v.view_of(), mut out) }
+    }
+    for i in 0..node.classes.len() {
+        if x.by_class.get_view_str(node.classes[i]) is .Some(v) { sh.try_all(d, n, st, pseudo, up, here, v.view_of(), mut out) }
+    }
+    if x.by_tag.get_view_str(node.tag) is .Some(v) { sh.try_all(d, n, st, pseudo, up, here, v.view_of(), mut out) }
+    sh.try_all(d, n, st, pseudo, up, here, x.any.view_of(), mut out)
+}
+
+priv fn Sheet.try_all(sh: Sheet, d: crimson.dom.Doc, n: u32, st: State, pseudo: str, up: Sieve, here: u64, list: [Cand], mut out: Vec<Hit>) {
+    for q in list {
+        if (q.a < 1024 && !up.has(q.a)) || (q.b < 1024 && !up.has(q.b)) || (q.c < 64 && ((here >> q.c.to_u64()) & 1) == 0) { continue }
+        let r = sh.rules[q.rule.to_u64()]
+        if r.sel.pseudo != pseudo { continue }
+        // :has() walks the subtree: the rest of the selector must match first
+        if r.has && !match_from(d, r.sel, 0, n, State { hover: st.hover, focus: st.focus, scope: st.scope, lax: true }) { continue }
+        if match_from(d, r.sel, 0, n, st) { out.push(Hit { spec: r.sel.spec, order: r.order, block: r.block, layer: r.layer }) }
+    }
+}
+
+test "selector matching" {
+    let d = crimson.html.parse("<div id=a class='x y'><p>1</p><p class=z data-k='en-US'>2</p><span>3</span></div>")
+    let p1 = d.nodes[3].kids[0]
+    let p2 = d.nodes[3].kids[1]
+    let st = State {}
+    let cases: Vec<(str, bool, bool)> = [
+        ("#a > p", true, true), ("div p:first-child", true, false), ("p + p", false, true),
+        (".x.y .z", false, true), ("p:not(.z)", true, false), ("[data-k|=en]", false, true),
+        ("p:nth-child(2n)", false, true), (":is(h1, p):nth-of-type(odd)", true, false),
+        ("body p ~ span", false, false), ("div:has(.z) p", true, true), ("div:has(> .y) p", false, false), ("p:has(+ .z)", true, false), ("p:not(:has(~ span))", false, false), ("p:last-of-type", false, true), ("p:unknown", false, false),
+    ]
+    for c in cases {
+        let s = parse_selectors(c.0)
+        assert matches(d, s[0], p1, st) == c.1
+        assert matches(d, s[0], p2, st) == c.2
+    }
+}
+
+test "specificity" {
+    assert parse_selectors("#a .b p")[0].spec == 0x010101
+    assert parse_selectors(":where(#a) p")[0].spec == 1
+    assert parse_selectors("a:hover")[0].spec == 0x000101
+}
+
+test "media queries" {
+    let env = Env { width: 1000.0, height: 700.0 }
+    assert media("screen and (min-width: 600px)", env)
+    assert !media("(max-width: 40em)", env)
+    assert !media("print", env)
+    assert media("print, (width >= 900px)", env)
+    assert media("(400px <= width < 1200px)", env)
+    assert !media("(prefers-color-scheme: dark)", env)
+}
+
+test "shorthands, !important, nested rules, broken input" {
+    let sh = Sheet {}
+    let imp: Vec<str> = []
+    let env = Env { width: 1000.0, height: 700.0 }
+    sh.add_css("@import url('b.css'); /* x */ p{margin:1px 2px;color:red!important} .c{ &:hover{color:blue} a{top:0} width:3px } @media print{q{top:0}} }}} z{", env, mut imp)
+    assert imp.len() == 1 && imp[0] == "b.css"
+    assert sh.blocks[0].len() == 5
+    assert sh.blocks[0][1].name == "margin-right" && sh.blocks[0][1].value == "2px"
+    assert sh.blocks[0][4].important
+    assert sh.rules.len() == 4 && sh.has_hover
+}
+
+test "@font-face" {
+    let sh = Sheet {}
+    let imp: Vec<str> = []
+    sh.add_css("@font-face{font-family:'FA Pro';font-weight:300;src:url(a.eot);src:url(a.eot?#x) format('embedded-opentype'),url(a.woff2) format('woff2'),url(a.woff) format('woff');unicode-range:U+0-FF,U+1E?}", Env { width: 100.0, height: 100.0 }, mut imp)
+    assert sh.faces.len() == 1 && sh.faces[0].family == "fa pro" && sh.faces[0].url == "a.woff2" && sh.faces[0].weight == 300
+    assert sh.faces[0].ranges.len() == 2 && sh.faces[0].ranges[0].1 == 255 && sh.faces[0].ranges[1].0 == 0x1e0 && sh.faces[0].ranges[1].1 == 0x1ef
+}
+
+test ":hover asks for a refresh only on elements it concerns" {
+    let d = crimson.html.parse("<div id=a>1</div><div id=b><p>2</p></div>")
+    let sh = Sheet {}
+    let imp: Vec<str> = []
+    sh.add_css("div{color:red} #b:hover{color:blue}", Env { width: 1000.0, height: 800.0 }, mut imp)
+    let a = d.nodes[2].kids[0]
+    let b = d.nodes[2].kids[1]
+    let p = d.nodes[b.to_u64()].kids[0]
+    assert sh.has_hover && sh.hover_hits(d, a, p) && sh.hover_hits(d, p, crimson.dom.NONE)
+    assert !sh.hover_hits(d, crimson.dom.NONE, a) && !sh.hover_hits(d, b, p)
+}
+
+test "rules looked up by attribute and by an id inside :where" {
+    let d = crimson.html.parse("<div id=a data-k=1><button type=button data-z=1 data-q=2>1</button></div><button id=b>2</button>")
+    let sh = Sheet {}
+    let imp: Vec<str> = []
+    sh.add_css("button:where(#a,#a *,#none){top:1px}[data-k] button{top:2px}[data-q]{top:3px}[data-none] button{top:4px}:is(#a){top:5px}*::before{top:6px}", Env { width: 900.0, height: 700.0 }, mut imp)
+    let up = Sieve {}
+    up.add(d.nodes[3])
+    let b = d.nodes[3].kids[0]
+    assert sh.collect(d, b, State {}, "", up).len() == 3
+    assert sh.collect(d, b, State {}, "before", up).len() == 1
+    assert sh.collect(d, 3, State {}, "", Sieve {}).len() == 1
+    for i in 0..d.nodes.len() { if d.nodes[i].id == "b" { assert sh.collect(d, i.to_u32(), State {}, "", Sieve {}).is_empty() } }
+}

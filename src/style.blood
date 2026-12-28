@@ -1,0 +1,1900 @@
+/// Computed style: cascade, inheritance, resolving lengths and colors.
+namespace crimson.style
+
+@derive(Copy, Eq)
+pub enum Display { None, Block, Inline, InlineBlock, Flex, InlineFlex, Grid, Table, Row, RowGroup, Cell, ListItem, Contents }
+@derive(Copy, Eq)
+pub enum Pos { Static, Relative, Absolute, Fixed }
+@derive(Copy, Eq)
+pub enum Side { None, Left, Right, Both }
+@derive(Copy, Eq)
+pub enum Align { Start, Center, End, Justify, Stretch, Baseline, Between, Around, Evenly, Auto }
+@derive(Copy, Eq)
+pub enum Space { Normal, NoWrap, Pre, PreWrap, PreLine }
+@derive(Copy, Eq)
+pub enum Family { Sans, Serif, Mono }
+
+/// px + percentage; `auto` overrides both ("none" for max-*).
+@derive(Copy, Eq)
+/// lo/hi: pixel limits given with min(), max(), clamp()
+pub struct Len { px: f32 = 0.0, pct: f32 = 0.0, auto: bool = false, lo: f32 = -1000000000.0, hi: f32 = 1000000000.0 }
+
+pub fn Len.resolve(l: Len, base: f32) -> f32 { if l.auto { 0.0 } else { std.num.max(std.num.min(l.px + l.pct * base, l.hi), l.lo) } }
+pub fn Len.or(l: Len, base: f32, fallback: f32) -> f32 { if l.auto { fallback } else { l.resolve(base) } }
+
+const AUTO: Len = Len { px: 0.0, pct: 0.0, auto: true }
+
+/// A layer of outer shadow; none if color is 0.
+@derive(Copy)
+pub struct Shade { x: f32 = 0.0, y: f32 = 0.0, blur: f32 = 0.0, spread: f32 = 0.0, color: u32 = 0 }
+
+/// Order of the sides: top, right, bottom, left.
+pub struct Style {
+    display: Display = .Inline
+    pos: Pos = .Static
+    float: Side = .None
+    clear: Side = .None
+    margin: [Len; 4] = [Len {}, Len {}, Len {}, Len {}]
+    padding: [Len; 4] = [Len {}, Len {}, Len {}, Len {}]
+    inset: [Len; 4] = [AUTO, AUTO, AUTO, AUTO]
+    bw: [f32; 4] = [3.0, 3.0, 3.0, 3.0]
+    bon: [bool; 4] = [false, false, false, false]
+    bc: [u32; 4] = [0, 0, 0, 0]
+    bc_set: [bool; 4] = [false, false, false, false]
+    w: Len = AUTO
+    /// A form control whose border wasn't touched: takes 2 px, 1 px is drawn
+    native: bool = false
+    /// New block formatting context (flow-root)
+    root: bool = false
+    /// text-box: 1 trim the top, 2 the bottom (capital height - baseline)
+    trim: u8 = 0
+    /// Multiple columns: requested width (0 none) and largest number of columns (0 free)
+    col_w: f32 = 0.0
+    col_n: u32 = 0
+    /// The font size was given as a length; bare monospace isn't reduced by 13/16
+    sized: bool = false
+    mono: bool = false
+    /// Width from content: 1 max-content, 2 min-content, 3 fit-content
+    fit: u8 = 0
+    /// Table caption; with cap_low it is at the bottom
+    caption: bool = false
+    cap_low: bool = false
+    h: Len = AUTO
+    min_w: Len = AUTO
+    min_h: Len = AUTO
+    max_w: Len = AUTO
+    max_h: Len = AUTO
+    border_box: bool = false
+    color: u32 = 0xff000000
+    bg: u32 = 0
+    grad: u32 = 0
+    grad_row: bool = false
+    bg_image: str = ""
+    bg_cover: u8 = 0
+    bg_repeat: bool = true
+    bg_x: Len = Len {}
+    bg_y: Len = Len {}
+    /// background-size measures (cover and contain are in bg_cover)
+    bg_w: Len = AUTO
+    bg_h: Len = AUTO
+    size: f32 = 16.0
+    bold: bool = false
+    italic: bool = false
+    family: Family = .Serif
+    /// A font family loaded by the page (index in Styles.fams + 1) and the chosen face
+    web: u32 = 0
+    weight: u32 = 400
+    face: u32 = 0
+    /// Positive: px, negative: factor, 0: normal
+    lh: f32 = 0.0
+    align: Align = .Start
+    valign: u8 = 0
+    ws: Space = .Normal
+    underline: bool = false
+    strike: bool = false
+    upper: u8 = 0
+    spacing: f32 = 0.0
+    indent: f32 = 0.0
+    list: u8 = 1
+    clip: bool = false
+    /// text-overflow: ellipsis and line limit (0 none)
+    dots: bool = false
+    clamp: u32 = 0
+    hidden: bool = false
+    opacity: f32 = 1.0
+    /// Color filter; none if empty
+    filter: str = ""
+    z: i32 = 0
+    /// z-index was given as a number: makes its own layer
+    layered: bool = false
+    radius: Len = Len {}
+    /// Corners that aren't rounded: 1 top left, 2 top right, 4 bottom right, 8 bottom left
+    square: u8 = 0
+    /// ::placeholder color
+    faint: u32 = 0xff757575
+    row: bool = true
+    reverse: bool = false
+    wrap: bool = false
+    justify: Align = .Start
+    /// align-content; Auto: not given
+    pack: Align = .Auto
+    items: Align = .Stretch
+    self_align: Align = .Auto
+    grow: f32 = 0.0
+    shrink: f32 = 1.0
+    basis: Len = AUTO
+    row_gap: Len = Len {}
+    col_gap: Len = Len {}
+    order: i32 = 0
+    ratio: f32 = 0.0
+    collapse: bool = false
+    spacing_t: f32 = 2.0
+    shadow: bool = false
+    shades: [Shade; 2] = [Shade {}, Shade {}]
+    /// Mouse pointer: 0 automatic, 1 hand, 2 text, 3 arrow, 4 move, 5 forbidden, 6 cross, 7 horizontal, 8 vertical, 9 wait, 10 help, 11 grab
+    pointer: u8 = 0
+    /// user-select: none
+    nosel: bool = false
+    /// pointer-events: none
+    nohit: bool = false
+    /// transition: duration and delay (ms); which properties: 1 position, 2 transform, 4 opacity
+    fade: f32 = 0.0
+    fade_wait: f32 = 0.0
+    fade_on: u8 = 7
+    /// justify-content: a value independent of direction, such as start/end
+    just_abs: bool = false
+    isolate: bool = false
+    /// overflow-y: auto or scroll
+    roll: bool = false
+    contain: u8 = 0
+    break_word: bool = false
+    content: str = ""
+    cols: str = ""
+    rows: str = ""
+    areas: str = ""
+    area: str = ""
+    col: str = ""
+    grow_row: str = ""
+    sticky: bool = false
+    /// transform: translate components
+    moved: bool = false
+    scale: f32 = 1.0
+    /// Rotation (radians)
+    turn: f32 = 0.0
+    move_x: Len = Len {}
+    move_y: Len = Len {}
+    clip_text: bool = false
+    masked: bool = false
+    /// mask-image address and place; takes the background image's place when computing is done
+    mask: str = ""
+    mask_at: Place = Place {}
+    /// The background image is drawn in this color, as coverage only (mask); 0 none
+    ink: u32 = 0
+    /// display:none came from the element's own rule
+    own_none: bool = false
+    /// SVG paint: 0 not given, 1 none, 2 color, 3 currentColor
+    fill: u32 = 0
+    fill_kind: u8 = 0
+    stroke: u32 = 0
+    stroke_kind: u8 = 0
+    vars: u32 = 0
+}
+
+/// Place and size of the image inside its box
+@derive(Copy)
+pub struct Place { cover: u8 = 0, repeat: bool = true, x: Len = Len {}, y: Len = Len {}, w: Len = AUTO, h: Len = AUTO }
+
+pub fn Style.border(s: Style, i: u64) -> f32 { if s.bon[i] { s.bw[i] } else { 0.0 } }
+pub fn Style.border_color(s: Style, i: u64) -> u32 { if s.bc_set[i] { s.bc[i] } else { s.color } }
+
+/// A new style carrying the inherited fields.
+pub fn Style.child(p: Style) -> Style {
+    Style { cap_low: p.cap_low, sized: p.sized, mono: p.mono,
+        color: p.color, size: p.size, bold: p.bold, italic: p.italic, family: p.family, web: p.web, weight: p.weight, lh: p.lh,
+        align: p.align, ws: p.ws, underline: p.underline, strike: p.strike, upper: p.upper,
+        spacing: p.spacing, indent: p.indent, list: p.list, hidden: p.hidden, collapse: p.collapse,
+        spacing_t: p.spacing_t, pointer: p.pointer, nosel: p.nosel, nohit: p.nohit, vars: p.vars, break_word: p.break_word,
+    }
+}
+
+priv struct Scope { parent: u32, map: Map<str, str> }
+
+pub struct Styles {
+    list: Vec<Style> = []
+    scopes: Vec<Scope> = []
+    /// @font-face family names
+    fams: Vec<str> = []
+    /// Number of nodes before pseudo-elements were added
+    base_nodes: u64 = 0
+    memo: Memo = Memo {}
+}
+
+/// Computed styles: an element with the same parent style, matching rules and presentation attributes gets the same style.
+/// Stays valid for later stylings as long as the rules and window size don't change.
+pub struct Memo { at: Map<str, u32> = Map.new(), list: Vec<Style> = [] }
+
+/// A parent style without a place in the cache: those below it aren't cached either
+const LOOSE: u32 = 0xffffffff
+const MEMO_MAX: u64 = 6000
+
+@derive(Copy)
+pub struct Ctx { em: f32, rem: f32, vw: f32, vh: f32, lh: f32 = 0.0 }
+
+// ---------------------------------------------------------------- length
+
+priv fn unit_px(v: f32, u: str, c: Ctx) -> Option<Len> {
+    let k: f32 = match u {
+        "px" | "" => 1.0, "em" => c.em, "rem" => c.rem, "lh" => c.lh, "rlh" => c.rem * 1.2, "%" => return .Some(Len { pct: v / 100.0 }),
+        "vw" | "dvw" | "svw" | "lvw" | "vi" | "cqw" | "cqi" => c.vw / 100.0, "vh" | "dvh" | "svh" | "lvh" | "vb" => c.vh / 100.0,
+        "vmin" => std.num.min(c.vw, c.vh) / 100.0, "vmax" => std.num.max(c.vw, c.vh) / 100.0,
+        "pt" => 1.3333334, "pc" => 16.0, "in" => 96.0, "cm" => 37.795277, "mm" => 3.7795277, "ch" | "ex" => c.em * 0.5,
+        _ => return .None,
+    }
+    .Some(Len { px: v * k })
+}
+
+pub fn parse_len(raw: str, c: Ctx) -> Option<Len> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let f = s.byte(0)
+    if crimson.text.is_digit(f) || f == '.' || f == '-' || f == '+' {
+        let from: u64 = 0
+        let t = if f == '.' { "0$s" } else if s.starts_with("-.") { "-0${s[1..]}" } else { "$s" }
+        let (v, used) = crimson.text.number(t, from)
+        if used == 0 { return .None }
+        let u = crimson.text.lower(t[used..])
+        if u.is_empty() && v != 0.0 { return .None }
+        return unit_px(v.to_f32(), u, c)
+    }
+    if s == "auto" || s == "none" || s == "normal" { return .Some(AUTO) }
+    if s == "max-content" || s == "min-content" || s.starts_with("fit-content") { return .Some(AUTO) }
+    if s.contains("(") {
+        let i: u64 = 0
+        let r = calc_sum(s, mut i, c, 0)
+        return if r is .Some(n) { .Some(Len { px: n.px, pct: n.pct, lo: n.lo, hi: n.hi }) } else { .None }
+    }
+    .None
+}
+
+/// Intermediate calc value: with `num`, a unitless number is in the `px` field.
+@derive(Copy)
+priv struct Num { px: f32, pct: f32 = 0.0, num: bool = false, lo: f32 = -1000000000.0, hi: f32 = 1000000000.0 }
+
+priv fn sp(s: str, mut i: u64) { while i < s.len() && crimson.text.is_space(s.byte(i)) { i += 1 } }
+
+priv fn calc_sum(s: str, mut i: u64, c: Ctx, depth: u32) -> Option<Num> {
+    if depth > 20 { return .None }
+    let .Some(a) = calc_mul(s, mut i, c, depth) else { return .None }
+    loop {
+        sp(s, mut i)
+        if i >= s.len() || (s.byte(i) != '+' && s.byte(i) != '-') { break }
+        let neg = s.byte(i) == '-'
+        i += 1
+        let .Some(b) = calc_mul(s, mut i, c, depth) else { return .None }
+        let k: f32 = if neg { -1.0 } else { 1.0 }
+        a = Num { px: a.px + k * b.px, pct: a.pct + k * b.pct, num: a.num && b.num }
+    }
+    .Some(a)
+}
+
+priv fn calc_mul(s: str, mut i: u64, c: Ctx, depth: u32) -> Option<Num> {
+    let .Some(a) = calc_atom(s, mut i, c, depth) else { return .None }
+    loop {
+        sp(s, mut i)
+        if i >= s.len() || (s.byte(i) != '*' && s.byte(i) != '/') { break }
+        let div = s.byte(i) == '/'
+        i += 1
+        let .Some(b) = calc_atom(s, mut i, c, depth) else { return .None }
+        if div {
+            // Division by a unitless zero is infinite; inside min/max it settles at the limit
+            if b.px == 0.0 && a.num && a.px != 0.0 {
+                a = Num { px: if a.px > 0.0 { 1000000000.0 } else { -1000000000.0 }, num: true }
+                continue
+            }
+            if b.px == 0.0 { return .None }
+            a = Num { px: a.px / b.px, pct: a.pct / b.px, num: a.num }
+        } else if a.num {
+            a = Num { px: a.px * b.px, pct: a.px * b.pct, num: b.num }
+        } else {
+            a = Num { px: a.px * b.px, pct: a.pct * b.px, num: false }
+        }
+    }
+    .Some(a)
+}
+
+priv fn calc_atom(s: str, mut i: u64, c: Ctx, depth: u32) -> Option<Num> {
+    sp(s, mut i)
+    if i >= s.len() { return .None }
+    let a = i
+    while i < s.len() && (crimson.text.is_alpha(s.byte(i)) || s.byte(i) == '-') && !(s.byte(i) == '-' && i == a) { i += 1 }
+    if i < s.len() && s.byte(i) == '(' {
+        let name = s[a..i].clone()
+        i += 1
+        let args: Vec<Num> = []
+        loop {
+            let .Some(v) = calc_sum(s, mut i, c, depth + 1) else { return .None }
+            args.push(v)
+            sp(s, mut i)
+            if i < s.len() && s.byte(i) == ',' {
+                i += 1
+                continue
+            }
+            break
+        }
+        if i < s.len() && s.byte(i) == ')' { i += 1 }
+        return match name {
+            "" | "calc" | "-webkit-calc" => .Some(args[0]),
+            "min" | "max" => {
+                // A percentage with fixed limits: the decision is left to layout
+                let mixed: u64 = 0
+                let at: u64 = 0
+                for q in 0..args.len() {
+                    if args[q].pct != 0.0 {
+                        mixed += 1
+                        at = q
+                    }
+                }
+                if mixed == 1 {
+                    let r = args[at]
+                    for q in 0..args.len() {
+                        if q == at { continue }
+                        if name == "min" { r.hi = std.num.min(r.hi, args[q].px) } else { r.lo = std.num.max(r.lo, args[q].px) }
+                    }
+                    return .Some(r)
+                }
+                let best = args[0]
+                for x in args {
+                    let less = x.px + x.pct * c.vw < best.px + best.pct * c.vw
+                    if less == (name == "min") { best = x }
+                }
+                .Some(best)
+            }
+            "round" => if args.len() == 2 && args[0].pct == 0.0 && args[1].px > 0.0 { .Some(Num { px: (args[0].px / args[1].px).round() * args[1].px, num: args[0].num }) } else { .None },
+            "clamp" => if args.len() == 3 {
+                if args[0].pct == 0.0 && args[2].pct == 0.0 && args[1].pct != 0.0 { return .Some(Num { px: args[1].px, pct: args[1].pct, lo: args[0].px, hi: std.num.max(args[2].px, args[0].px) }) }
+                let lo = args[0].px + args[0].pct * c.vw
+                let v = args[1].px + args[1].pct * c.vw
+                let hi = args[2].px + args[2].pct * c.vw
+                if v < lo { .Some(args[0]) } else if v > hi { .Some(args[2]) } else { .Some(args[1]) }
+            } else { .None },
+            _ => .None,
+        }
+    }
+    i = a
+    let t = if s.byte(i) == '.' { "0${s[i..]}" } else { s[i..].clone() }
+    let extra: u64 = if s.byte(i) == '.' { 1 } else { 0 }
+    let (v, used) = crimson.text.number(t, 0)
+    if used == 0 { return .None }
+    i += used - extra
+    let u = i
+    while i < s.len() && (crimson.text.is_alpha(s.byte(i)) || s.byte(i) == '%') { i += 1 }
+    if i == u { return .Some(Num { px: v.to_f32(), num: true }) }
+    let .Some(l) = unit_px(v.to_f32(), crimson.text.lower(s[u..i]), c) else { return .None }
+    .Some(Num { px: l.px, pct: l.pct })
+}
+
+// ---------------------------------------------------------------- color
+
+priv fn clamp255(v: f32) -> u32 { if v <= 0.0 { 0 } else if v >= 255.0 { 255 } else { (v + 0.5).to_u32() } }
+pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    (clamp255(a * 255.0) << 24) | (clamp255(r) << 16) | (clamp255(g) << 8) | clamp255(b)
+}
+
+pub fn parse_color(raw: str, current: u32) -> Option<u32> {
+    let s = crimson.text.lower(raw.trim())
+    if s.is_empty() { return .None }
+    if s.byte(0) == '#' {
+        let v: u32 = 0
+        for i in 1..s.len() {
+            let h = crimson.css.hex_digit(s.byte(i))
+            if h > 15 || i > 8 { return .None }
+            v = (v << 4) | h.to_u32()
+        }
+        return match s.len() {
+            7 => .Some(0xff000000 | v),
+            9 => .Some((v >> 8) | ((v & 0xff) << 24)),
+            4 => .Some(0xff000000 | (((v >> 8) & 15) * 0x110000) | (((v >> 4) & 15) * 0x1100) | ((v & 15) * 0x11)),
+            5 => .Some((((v >> 12) & 15) * 0x110000) | (((v >> 8) & 15) * 0x1100) | (((v >> 4) & 15) * 0x11) | ((v & 15) * 0x11000000)),
+            _ => .None,
+        }
+    }
+    let open = s.find("(") catch { _ => return named(s, current) }
+    let name = s[..open].clone()
+    let end = std.text.rfind(s, ")") catch { _ => s.len() }
+    if end <= open { return .None }
+    let list = "${s[open + 1..end]}"
+    let args = color_args(list)
+    if name == "light-dark" && args.len() > 0 { return parse_color(args[0], current) }
+    if args.len() < 3 { return .None }
+    if name == "var" || name == "color-mix" { return .None }
+    let v: Vec<f32> = []
+    let pct: Vec<bool> = []
+    let base: u64 = if name == "color" { 1 } else { 0 }
+    for k in base..args.len() {
+        let t = if args[k].starts_with(".") { "0${args[k]}" } else if args[k].starts_with("-.") { "-0${args[k][1..]}" } else { args[k].clone() }
+        if t.contains("(") {
+            // calc(), min(), max(), clamp()
+            let i: u64 = 0
+            let .Some(q) = calc_sum(t, mut i, Ctx { em: 0.0, rem: 0.0, vw: 0.0, vh: 0.0 }, 0) else { return .None }
+            pct.push(!q.num && q.pct != 0.0)
+            v.push(if q.pct != 0.0 { q.pct * 100.0 } else { q.px })
+            continue
+        }
+        let (n, used) = crimson.text.number(t, 0)
+        if used == 0 && t != "none" { return .None }
+        v.push(n.to_f32())
+        pct.push(t.ends_with("%"))
+    }
+    if v.len() < 3 { return .None }
+    let alpha: f32 = if v.len() > 3 { if pct[3] { v[3] / 100.0 } else { v[3] } } else { 1.0 }
+    match name {
+        "rgb" | "rgba" => {
+            for k in 0..3 { if pct[k] { v[k] = v[k] * 2.55 } }
+            .Some(rgba(v[0], v[1], v[2], alpha))
+        }
+        "color" => .Some(rgba(v[0] * 255.0, v[1] * 255.0, v[2] * 255.0, alpha)),
+        "hsl" | "hsla" => {
+            let h = v[0] / 360.0
+            h = h - h.floor()
+            let sat = std.num.min(std.num.max(v[1] / 100.0, 0.0), 1.0)
+            let l = std.num.min(std.num.max(v[2] / 100.0, 0.0), 1.0)
+            let q = if l < 0.5 { l * (1.0 + sat) } else { l + sat - l * sat }
+            let p = 2.0 * l - q
+            .Some(rgba(hue(p, q, h + 0.33333334) * 255.0, hue(p, q, h) * 255.0, hue(p, q, h - 0.33333334) * 255.0, alpha))
+        }
+        "oklch" | "oklab" => {
+            let l: f64 = (if pct[0] { v[0] / 100.0 } else { v[0] }).to_f64()
+            let a: f64 = v[1].to_f64()
+            let b: f64 = v[2].to_f64()
+            if name == "oklch" {
+                let ch: f64 = if pct[1] { a * 0.004 } else { a }
+                let rad = b * 0.017453292519943295
+                a = ch * rad.cos()
+                b = ch * rad.sin()
+            }
+            let l1 = l + 0.3963377774 * a + 0.2158037573 * b
+            let m1 = l - 0.1055613458 * a - 0.0638541728 * b
+            let s1 = l - 0.0894841775 * a - 1.291485548 * b
+            let l3 = l1 * l1 * l1
+            let m3 = m1 * m1 * m1
+            let s3 = s1 * s1 * s1
+            .Some(rgba(gamma(4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3), gamma(-1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3), gamma(-0.0041960863 * l3 - 0.7034186147 * m3 + 1.707614701 * s3), alpha))
+        }
+        _ => .None,
+    }
+}
+
+priv fn gamma(x: f64) -> f32 {
+    if x <= 0.0 { return 0.0 }
+    let y = if x <= 0.0031308 { 12.92 * x } else { 1.055 * x.pow(0.4166666666666667) - 0.055 }
+    (y * 255.0).to_f32()
+}
+
+priv fn hue(p: f32, q: f32, raw: f32) -> f32 {
+    let t = raw - raw.floor()
+    if t < 0.16666667 { return p + (q - p) * 6.0 * t }
+    if t < 0.5 { return q }
+    if t < 0.6666667 { return p + (q - p) * (0.6666667 - t) * 6.0 }
+    p
+}
+
+priv fn named(s: str, current: u32) -> Option<u32> {
+    if s == "transparent" { return .Some(0) }
+    if s == "currentcolor" { return .Some(current) }
+    let v: u32 = match s {
+"aliceblue" => 0xf0f8ff, "antiquewhite" => 0xfaebd7, "aqua" => 0x00ffff, "aquamarine" => 0x7fffd4, "azure" => 0xf0ffff, "beige" => 0xf5f5dc,
+        "bisque" => 0xffe4c4, "black" => 0x000000, "blanchedalmond" => 0xffebcd, "blue" => 0x0000ff, "blueviolet" => 0x8a2be2, "brown" => 0xa52a2a,
+        "burlywood" => 0xdeb887, "cadetblue" => 0x5f9ea0, "chartreuse" => 0x7fff00, "chocolate" => 0xd2691e, "coral" => 0xff7f50, "cornflowerblue" => 0x6495ed,
+        "cornsilk" => 0xfff8dc, "crimson" => 0xdc143c, "cyan" => 0x00ffff, "darkblue" => 0x00008b, "darkcyan" => 0x008b8b, "darkgoldenrod" => 0xb8860b,
+        "darkgray" => 0xa9a9a9, "darkgreen" => 0x006400, "darkgrey" => 0xa9a9a9, "darkkhaki" => 0xbdb76b, "darkmagenta" => 0x8b008b, "darkolivegreen" => 0x556b2f,
+        "darkorange" => 0xff8c00, "darkorchid" => 0x9932cc, "darkred" => 0x8b0000, "darksalmon" => 0xe9967a, "darkseagreen" => 0x8fbc8f, "darkslateblue" => 0x483d8b,
+        "darkslategray" => 0x2f4f4f, "darkslategrey" => 0x2f4f4f, "darkturquoise" => 0x00ced1, "darkviolet" => 0x9400d3, "deeppink" => 0xff1493, "deepskyblue" => 0x00bfff,
+        "dimgray" => 0x696969, "dimgrey" => 0x696969, "dodgerblue" => 0x1e90ff, "firebrick" => 0xb22222, "floralwhite" => 0xfffaf0, "forestgreen" => 0x228b22,
+        "fuchsia" => 0xff00ff, "gainsboro" => 0xdcdcdc, "ghostwhite" => 0xf8f8ff, "gold" => 0xffd700, "goldenrod" => 0xdaa520, "gray" => 0x808080,
+        "green" => 0x008000, "greenyellow" => 0xadff2f, "grey" => 0x808080, "honeydew" => 0xf0fff0, "hotpink" => 0xff69b4, "indianred" => 0xcd5c5c,
+        "indigo" => 0x4b0082, "ivory" => 0xfffff0, "khaki" => 0xf0e68c, "lavender" => 0xe6e6fa, "lavenderblush" => 0xfff0f5, "lawngreen" => 0x7cfc00,
+        "lemonchiffon" => 0xfffacd, "lightblue" => 0xadd8e6, "lightcoral" => 0xf08080, "lightcyan" => 0xe0ffff, "lightgoldenrodyellow" => 0xfafad2, "lightgray" => 0xd3d3d3,
+        "lightgreen" => 0x90ee90, "lightgrey" => 0xd3d3d3, "lightpink" => 0xffb6c1, "lightsalmon" => 0xffa07a, "lightseagreen" => 0x20b2aa, "lightskyblue" => 0x87cefa,
+        "lightslategray" => 0x778899, "lightslategrey" => 0x778899, "lightsteelblue" => 0xb0c4de, "lightyellow" => 0xffffe0, "lime" => 0x00ff00, "limegreen" => 0x32cd32,
+        "linen" => 0xfaf0e6, "magenta" => 0xff00ff, "maroon" => 0x800000, "mediumaquamarine" => 0x66cdaa, "mediumblue" => 0x0000cd, "mediumorchid" => 0xba55d3,
+        "mediumpurple" => 0x9370db, "mediumseagreen" => 0x3cb371, "mediumslateblue" => 0x7b68ee, "mediumspringgreen" => 0x00fa9a, "mediumturquoise" => 0x48d1cc, "mediumvioletred" => 0xc71585,
+        "midnightblue" => 0x191970, "mintcream" => 0xf5fffa, "mistyrose" => 0xffe4e1, "moccasin" => 0xffe4b5, "navajowhite" => 0xffdead, "navy" => 0x000080,
+        "oldlace" => 0xfdf5e6, "olive" => 0x808000, "olivedrab" => 0x6b8e23, "orange" => 0xffa500, "orangered" => 0xff4500, "orchid" => 0xda70d6,
+        "palegoldenrod" => 0xeee8aa, "palegreen" => 0x98fb98, "paleturquoise" => 0xafeeee, "palevioletred" => 0xdb7093, "papayawhip" => 0xffefd5, "peachpuff" => 0xffdab9,
+        "peru" => 0xcd853f, "pink" => 0xffc0cb, "plum" => 0xdda0dd, "powderblue" => 0xb0e0e6, "purple" => 0x800080, "rebeccapurple" => 0x663399,
+        "red" => 0xff0000, "rosybrown" => 0xbc8f8f, "royalblue" => 0x4169e1, "saddlebrown" => 0x8b4513, "salmon" => 0xfa8072, "sandybrown" => 0xf4a460,
+        "seagreen" => 0x2e8b57, "seashell" => 0xfff5ee, "sienna" => 0xa0522d, "silver" => 0xc0c0c0, "skyblue" => 0x87ceeb, "slateblue" => 0x6a5acd,
+        "slategray" => 0x708090, "slategrey" => 0x708090, "snow" => 0xfffafa, "springgreen" => 0x00ff7f, "steelblue" => 0x4682b4, "tan" => 0xd2b48c,
+        "teal" => 0x008080, "thistle" => 0xd8bfd8, "tomato" => 0xff6347, "turquoise" => 0x40e0d0, "violet" => 0xee82ee, "wheat" => 0xf5deb3,
+        "white" => 0xffffff, "whitesmoke" => 0xf5f5f5, "yellow" => 0xffff00, "yellowgreen" => 0x9acd32,
+        "canvas" => 0xffffff, "canvastext" => 0, "linktext" => 0x0000ee, "buttonface" => 0xefefef,
+        _ => return .None,
+    }
+    .Some(0xff000000 | v)
+}
+
+// ---------------------------------------------------------------- var()
+
+priv fn Styles.lookup(t: Styles, scope: u32, name: str) -> Option<str> {
+    let k = scope
+    while k != 0 {
+        let sc = t.scopes[k.to_u64() - 1]
+        if sc.map.get_cloned_str(name) is .Some(v) { return .Some(v) }
+        k = sc.parent
+    }
+    .None
+}
+
+priv fn Styles.subst(t: Styles, scope: u32, s: str, depth: u32) -> Option<str> from {} {
+    if depth > 16 || s.len() > 20000 { return .None }
+    let at = s.find("var(") catch { _ => return .Some("$s") }
+    let e = at + 4
+    let lvl: u32 = 1
+    while e < s.len() {
+        if s.byte(e) == '(' { lvl += 1 }
+        if s.byte(e) == ')' {
+            lvl -= 1
+            if lvl == 0 { break }
+        }
+        e += 1
+    }
+    let inner = "${s[at + 4..e]}"
+    let comma = inner.find(",") catch { _ => inner.len() }
+    let name = inner[..comma].trim()
+    let val: Option<str> = .None
+    if t.lookup(scope, name) is .Some(v) { val = t.subst(scope, v, depth + 1) }
+    if val is .None && comma < inner.len() { val = t.subst(scope, inner[comma + 1..].trim(), depth + 1) }
+    let .Some(v) = val else { return .None }
+    let rest = if e < s.len() { "${s[e + 1..]}" } else { "" }
+    let .Some(tail) = t.subst(scope, rest, depth + 1) else { return .None }
+    .Some("${s[..at]}$v$tail")
+}
+
+// ---------------------------------------------------------------- applying properties
+
+priv fn millis(t: str) -> f32 { if t.ends_with("ms") { num_or(t, 0.0) } else if t.ends_with("s") { num_or(t, 0.0) * 1000.0 } else { 0.0 } }
+
+priv fn fade_bit(name: str) -> u8 {
+    match name {
+        "all" => 7,
+        "left" | "right" | "top" | "bottom" | "inset" => 1,
+        "transform" | "translate" => 2,
+        "opacity" => 4,
+        _ => 0,
+    }
+}
+
+/// "left .3s ease .1s, opacity 200ms"
+priv fn transition(mut s: Style, v: str) {
+    s.fade = 0.0
+    s.fade_wait = 0.0
+    s.fade_on = 0
+    if v == "none" { return }
+    for part in crimson.css.split_top(v, ',') {
+        let bit: u8 = 7
+        let times: u32 = 0
+        let dur: f32 = 0.0
+        let wait: f32 = 0.0
+        for w in crimson.css.split_ws(part) {
+            let first = w.byte(0)
+            if crimson.text.is_digit(first) || first == '.' || first == '-' {
+                if times == 0 { dur = millis(w) } else { wait = std.num.max(millis(w), 0.0) }
+                times += 1
+            } else if !w.contains("(") && w != "linear" && !w.starts_with("ease") && !w.starts_with("step") { bit = fade_bit(w) }
+        }
+        if bit == 0 || dur <= 0.0 { continue }
+        s.fade_on |= bit
+        if dur > s.fade {
+            s.fade = dur
+            s.fade_wait = wait
+        }
+    }
+}
+
+priv fn pack_of(v: str) -> Align { if v == "normal" || v == "stretch" { .Auto } else { align_of(v) } }
+
+priv fn align_of(v: str) -> Align {
+    match v {
+        "center" | "-webkit-center" => .Center,
+        "end" | "flex-end" | "right" | "last" => .End,
+        "justify" => .Justify,
+        "stretch" => .Stretch,
+        "baseline" => .Baseline,
+        "space-between" => .Between,
+        "space-around" => .Around,
+        "space-evenly" => .Evenly,
+        "auto" => .Auto,
+        _ => .Start,
+    }
+}
+
+priv fn side_index(name: str) -> u64 {
+    if name.contains("top") { 0 } else if name.contains("right") { 1 } else if name.contains("bottom") { 2 } else { 3 }
+}
+
+priv fn border_word(mut s: Style, i: u64, w: str, c: Ctx) {
+    match w {
+        "none" | "hidden" => { s.bon[i] = false }
+        "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset" => { s.bon[i] = true }
+        "thin" => { s.bw[i] = 1.0 }
+        "medium" => { s.bw[i] = 3.0 }
+        "thick" => { s.bw[i] = 5.0 }
+        _ => {
+            if parse_len(w, c) is .Some(l) {
+                s.bw[i] = if l.px > 0.0 && l.px < 1.0 { 1.0 } else { std.num.max(l.px, 0.0) }
+            } else if parse_color(w, s.color) is .Some(col) {
+                s.bc[i] = col
+                s.bc_set[i] = true
+            }
+        }
+    }
+}
+
+/// Rounding of single corners: the largest of the non-zero ones becomes the common radius.
+priv fn corner(mut s: Style, i: u32, v: str, c: Ctx) {
+    let w = crimson.css.split_ws(v)
+    if w.is_empty() { return }
+    let .Some(l) = parse_len(w[0], c) else { return }
+    let bit = (1 << i).to_u8()
+    if l.px <= 0.0 && l.pct <= 0.0 {
+        s.square |= bit
+        return
+    }
+    // If a single corner is given for the first time, the others stay square
+    if s.radius.px <= 0.0 && s.radius.pct <= 0.0 { s.square = if i == 0 { 14 } else { s.square | (15 & ~bit) } } else { s.square = s.square & ~bit }
+    if l.px > s.radius.px || l.pct > s.radius.pct { s.radius = l }
+    s.square = s.square & ~bit
+}
+
+/// A shadow "0 3px 6px rgba(..)"; inset and invisible shadows are ignored.
+priv fn parse_shade(raw: str, current: u32, c: Ctx) -> Option<Shade> {
+    let n: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let k: u64 = 0
+    let col = current
+    for w in crimson.css.split_ws(raw) {
+        if w == "inset" || w == "none" { return .None }
+        if k < 4 { if parse_len(w, c) is .Some(l) {
+            n[k] = l.px
+            k += 1
+            continue
+        } }
+        if parse_color(w, current) is .Some(x) { col = x }
+    }
+    if k < 2 || (col >> 24) == 0 || (n[0] == 0.0 && n[1] == 0.0 && n[2] <= 0.0 && n[3] <= 0.0) { return .None }
+    .Some(Shade { x: n[0], y: n[1], blur: std.num.max(n[2], 0.0), spread: n[3], color: col })
+}
+
+/// Initial value of non-inherited properties for unset/initial; empty: don't touch.
+priv fn initial_of(name: str) -> str {
+    if name.starts_with("padding") || name.starts_with("margin") { return "0" }
+    match name {
+        "min-width" | "min-height" | "top" | "right" | "bottom" | "left" | "inset" | "flex-basis" | "z-index" => "auto",
+        "max-width" | "max-height" | "transform" | "box-shadow" | "grid-template-columns" | "grid-template-rows" | "grid-template-areas" | "float" => "none",
+        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => "0 none",
+        "border-radius" | "border-width" | "flex-grow" | "order" => "0",
+        "opacity" | "flex-shrink" => "1",
+        "flex" => "0 1 auto",
+        "position" => "static",
+        "overflow" | "overflow-x" | "overflow-y" => "visible",
+        _ => "",
+    }
+}
+
+/// `v`: value with var() resolved; `p`: style of the parent.
+priv fn apply(mut s: Style, name: str, v: str, c_: Ctx, p: Style) {
+    let c = c_
+    if v.contains("lh") { c.lh = if s.lh > 0.0 { s.lh } else if s.lh < 0.0 { 0.0 - s.lh * s.size } else { s.size * 1.2 } }
+    if v == "inherit" || v == "unset" || v == "initial" || v == "revert" {
+        let inh = v == "inherit"
+        match name {
+            "color" => { s.color = if v == "initial" { 0xff000000 } else { p.color } }
+            "background-color" | "background" => { s.bg = if inh { p.bg } else { 0 } }
+            "font-size" => { s.size = p.size }
+            "font-weight" => {
+                s.bold = p.bold
+                s.weight = p.weight
+            }
+            "font-family" | "font" => { s.family = p.family }
+            "line-height" => { s.lh = p.lh }
+            "text-align" => { s.align = p.align }
+            "text-decoration" => { s.underline = p.underline }
+            "width" => { s.w = if inh { p.w } else { AUTO } }
+            "height" => { s.h = if inh { p.h } else { AUTO } }
+            "display" => { s.display = if inh { p.display } else { .Inline } }
+            _ => {
+                let first = if inh { "" } else { initial_of(name) }
+                if !first.is_empty() { apply(mut s, name, first, c, p) }
+            }
+        }
+        return
+    }
+    match name {
+        "-crimson-native" => { s.native = v == "1" }
+        "text-box" | "text-box-trim" => { s.trim = if v.contains("both") { 3 } else if v.contains("start") { 1 } else if v.contains("end") { 2 } else { 0 } }
+        "column-width" => { s.col_w = if parse_len(v, c) is .Some(l) { l.px } else { 0.0 } }
+        "column-count" => { s.col_n = crimson.text.parse_u32(v, 0) }
+        "columns" => {
+            s.col_w = 0.0
+            s.col_n = 0
+            for w in crimson.css.split_ws(v) {
+                let n = crimson.text.parse_u32(w, 0)
+                if n > 0 && w.len() < 3 { s.col_n = n } else if parse_len(w, c) is .Some(l) { s.col_w = l.px }
+            }
+        }
+        "caption-side" => { s.cap_low = v == "bottom" }
+        "display" => {
+            s.caption = v == "table-caption"
+            s.root = v == "flow-root"
+            s.display = match v {
+                "none" => .None,
+                "block" | "flow-root" | "-webkit-box" => .Block,
+                "inline" => .Inline,
+                "inline-block" => .InlineBlock,
+                "flex" | "-webkit-flex" => .Flex,
+                "inline-flex" => .InlineFlex,
+                "grid" | "inline-grid" => .Grid,
+                "table" | "inline-table" => .Table,
+                "table-row" => .Row,
+                "table-row-group" | "table-header-group" | "table-footer-group" => .RowGroup,
+                "table-cell" => .Cell,
+                "table-caption" => .Block,
+                "table-column" | "table-column-group" => .None,
+                "list-item" => .ListItem,
+                "contents" => .Contents,
+                _ => s.display,
+            }
+        }
+        "position" => {
+            s.sticky = v == "sticky" || v == "-webkit-sticky"
+            s.pos = match v { "relative" | "sticky" | "-webkit-sticky" => .Relative, "absolute" => .Absolute, "fixed" => .Fixed, _ => .Static } }
+        "float" => { s.float = match v { "left" | "inline-start" => .Left, "right" | "inline-end" => .Right, _ => .None } }
+        "clear" => { s.clear = match v { "left" => .Left, "right" => .Right, "both" => .Both, _ => .None } }
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => if parse_len(v, c) is .Some(l) { s.margin[side_index(name)] = l },
+        "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => if parse_len(v, c) is .Some(l) { s.padding[side_index(name)] = Len { px: std.num.max(l.px, 0.0), pct: l.pct } },
+        "top" | "right" | "bottom" | "left" => if parse_len(v, c) is .Some(l) { s.inset[side_index(name)] = l },
+        "border" => {
+            for i in 0..4 {
+                s.bon[i] = false
+                s.bw[i] = 3.0
+                s.bc_set[i] = false
+                for w in crimson.css.split_ws(v) { border_word(mut s, i, w, c) }
+                if v == "0" { s.bon[i] = false }
+            }
+        }
+        "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            let i = side_index(name)
+            s.bon[i] = false
+            s.bw[i] = 3.0
+            s.bc_set[i] = false
+            for w in crimson.css.split_ws(v) { border_word(mut s, i, w, c) }
+        }
+        "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width"
+        | "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style"
+        | "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => border_word(mut s, side_index(name), v, c),
+        "border-radius" => {
+            let w = crimson.css.split_ws(v)
+            s.square = 0
+            s.radius = Len {}
+            let n = w.len()
+            for i in 0..n { if w[i] == "/" { n = i
+                break } }
+            if n > 0 {
+                // top left, top right, bottom right, bottom left; missing ones come from the diagonal
+                let at: [u64; 4] = [0, if n > 1 { 1 } else { 0 }, if n > 2 { 2 } else { 0 }, if n > 3 { 3 } else if n > 1 { 1 } else { 0 }]
+                for i in 0..4 { corner(mut s, i.to_u32(), w[at[i]], c) }
+            }
+        }
+        "border-top-left-radius" | "border-start-start-radius" => corner(mut s, 0, v, c),
+        "border-top-right-radius" | "border-start-end-radius" => corner(mut s, 1, v, c),
+        "border-bottom-right-radius" | "border-end-end-radius" => corner(mut s, 2, v, c),
+        "border-bottom-left-radius" | "border-end-start-radius" => corner(mut s, 3, v, c),
+        "width" => if parse_len(v, c) is .Some(l) {
+            s.w = l
+            s.fit = match v.trim() { "max-content" | "-webkit-max-content" => 1, "min-content" | "-webkit-min-content" => 2, _ => if v.contains("fit-content") { 3 } else { 0 } }
+        },
+        "height" => if parse_len(v, c) is .Some(l) { s.h = l },
+        "min-width" => if parse_len(v, c) is .Some(l) { s.min_w = l },
+        "min-height" => if parse_len(v, c) is .Some(l) { s.min_h = l },
+        "max-width" => if parse_len(v, c) is .Some(l) { s.max_w = l },
+        "max-height" => if parse_len(v, c) is .Some(l) { s.max_h = l },
+        "box-sizing" => { s.border_box = v == "border-box" }
+        "color" => if parse_color(v, p.color) is .Some(x) { s.color = x },
+        "background-color" => if parse_color(v, s.color) is .Some(x) { s.bg = x },
+        "background" => {
+            s.bg = 0
+            s.grad = 0
+            s.bg_image = ""
+            s.set_place(Place {})
+            background(mut s, v, c)
+        }
+        "background-image" => {
+            s.grad = 0
+            s.bg_image = ""
+            background(mut s, v, c)
+        }
+        "background-size" => {
+            let q = s.place()
+            q.sized(v, c)
+            s.set_place(q)
+        }
+        "background-repeat" => { s.bg_repeat = !v.contains("no-repeat") }
+        "background-position" => {
+            let q = s.place()
+            q.moved(v, c)
+            s.set_place(q)
+        }
+        "font-size" => {
+            s.sized = if v.ends_with("em") && !v.ends_with("rem") || v.ends_with("%") { p.sized } else { crimson.text.is_digit(v.byte(0)) || v.byte(0) == '.' || v.contains("(") }
+            s.size = match v {
+                "xx-small" => 9.0, "x-small" => 10.0, "small" => 13.0, "medium" => 16.0, "large" => 18.0, "x-large" => 24.0, "xx-large" => 32.0,
+                "smaller" => p.size / 1.2, "larger" => p.size * 1.2,
+                _ => if parse_len(v, Ctx { em: p.size, rem: c.rem, vw: c.vw, vh: c.vh }) is .Some(l) { l.px + l.pct * p.size } else { s.size },
+            }
+            s.size = std.num.min(std.num.max(s.size, 0.0), 400.0)
+        }
+        "font-weight" => {
+            let (n, used) = crimson.text.number(v, 0)
+            s.bold = if used > 0 { n >= 600.0 } else { v == "bold" || v == "bolder" }
+            s.weight = if used > 0 { n.to_u32() } else if s.bold { 700 } else if v == "lighter" { 300 } else { 400 }
+        }
+        "font-style" => { s.italic = v == "italic" || v.starts_with("oblique") }
+        "font-family" => {
+            s.family = family_of(v, s.family)
+            s.mono = v.trim() == "monospace"
+        }
+        "font" => font_short(mut s, v, c, p),
+        "line-height" => {
+            if v == "normal" { s.lh = 0.0 } else {
+                let t = if v.starts_with(".") { "0$v" } else { "$v" }
+                let (n, used) = crimson.text.number(t, 0)
+                if used > 0 && used == t.len() { s.lh = 0.0 - n.to_f32() }
+                else if parse_len(v, Ctx { em: s.size, rem: c.rem, vw: c.vw, vh: c.vh }) is .Some(l) { s.lh = if l.pct != 0.0 { l.pct * s.size } else { l.px } }
+            }
+        }
+        "text-align" => { s.align = align_of(v) }
+        "vertical-align" => { s.valign = match v { "top" | "text-top" => 1, "middle" => 2, "bottom" | "text-bottom" => 3, "sub" => 4, "super" => 5, _ => 0 } }
+        "white-space" => { s.ws = match v { "nowrap" => .NoWrap, "pre" => .Pre, "pre-wrap" | "break-spaces" => .PreWrap, "pre-line" => .PreLine, _ => .Normal } }
+        "text-overflow" => { s.dots = v.contains("ellipsis") }
+        "-webkit-line-clamp" | "line-clamp" => { s.clamp = crimson.text.parse_u32(v, 0) }
+        "text-wrap" => if v == "nowrap" { s.ws = .NoWrap },
+        "overflow-wrap" | "word-break" => { s.break_word = v != "normal" && v != "keep-all" }
+        "text-decoration" => {
+            if v.contains("none") {
+                s.underline = false
+                s.strike = false
+            }
+            if v.contains("underline") { s.underline = true }
+            if v.contains("line-through") { s.strike = true }
+        }
+        "text-transform" => { s.upper = match v { "uppercase" => 1, "lowercase" => 2, "capitalize" => 3, _ => 0 } }
+        "letter-spacing" => if parse_len(v, c) is .Some(l) { s.spacing = l.px },
+        "text-indent" => if parse_len(v, c) is .Some(l) { s.indent = l.px },
+        "list-style" | "list-style-type" => {
+            for w in crimson.css.split_ws(v) {
+                s.list = match w {
+                    "none" => 0, "disc" => 1, "circle" => 2, "square" => 3, "decimal" => 4, "decimal-leading-zero" => 4, "lower-alpha" | "lower-latin" => 5, "upper-alpha" | "upper-latin" => 6, "lower-roman" => 7, "upper-roman" => 8,
+                    _ => s.list,
+                }
+            }
+        }
+        "overflow" => {
+            s.clip = v != "visible"
+            s.roll = v.ends_with("auto") || v.ends_with("scroll")
+        }
+        "overflow-x" | "overflow-y" => {
+            if name == "overflow-y" { s.roll = v == "auto" || v == "scroll" }
+             s.clip = s.clip || (v != "visible")
+        }
+        "visibility" => { s.hidden = v != "visible" }
+        "filter" | "-webkit-filter" => { s.filter = if v == "none" || v == "initial" || v == "unset" { "" } else { "$v" } }
+        "opacity" => {
+            let t = if v.starts_with(".") { "0$v" } else { "$v" }
+            let (n, used) = crimson.text.number(t, 0)
+            if used > 0 { s.opacity = std.num.min(if t.ends_with("%") { n.to_f32() / 100.0 } else { n.to_f32() }, 1.0) }
+        }
+        "z-index" => {
+            let (n, used) = crimson.text.number(v, 0)
+            s.z = if used > 0 { n.to_i32() } else { 0 }
+            s.layered = used > 0
+        }
+        "flex-direction" => {
+            s.row = v.starts_with("row")
+            s.reverse = v.ends_with("reverse")
+        }
+        "flex-wrap" => { s.wrap = v.starts_with("wrap") }
+        "flex-flow" => {
+            s.row = !v.contains("column")
+            s.wrap = v.contains("wrap") && !v.contains("nowrap")
+        }
+        "justify-content" => {
+            s.justify = align_of(v)
+            s.just_abs = v == "start" || v == "end" || v == "left" || v == "right"
+        }
+        "align-items" => { s.items = if v == "normal" { .Stretch } else { align_of(v) } }
+        "align-self" => { s.self_align = align_of(v) }
+        "place-items" => { s.items = align_of(crimson.css.split_ws(v)[0]) }
+        "align-content" => { s.pack = pack_of(v) }
+        "place-content" => {
+            let w = crimson.css.split_ws(v)
+            s.pack = pack_of(w[0])
+            s.justify = align_of(w[w.len() - 1])
+        }
+        "flex-grow" => { s.grow = num_or(v, 0.0) }
+        "flex-shrink" => { s.shrink = num_or(v, 1.0) }
+        "flex-basis" => if parse_len(v, c) is .Some(l) { s.basis = l },
+        "flex" => {
+            if v == "none" {
+                s.grow = 0.0
+                s.shrink = 0.0
+                s.basis = AUTO
+                return
+            }
+            s.grow = if v == "auto" { 1.0 } else { 0.0 }
+            s.shrink = 1.0
+            s.basis = if v == "auto" { AUTO } else { Len {} }
+            let seen: u32 = 0
+            for w in crimson.css.split_ws(v) {
+                let t = if w.starts_with(".") { "0$w" } else { "$w" }
+                let (n, used) = crimson.text.number(t, 0)
+                if used > 0 && used == t.len() && seen < 2 {
+                    if seen == 0 { s.grow = n.to_f32() } else { s.shrink = n.to_f32() }
+                    seen += 1
+                } else if parse_len(w, c) is .Some(l) { s.basis = l }
+            }
+            // If only the size is given ("flex: 12rem") the grow factor is 1
+            if seen == 0 { s.grow = 1.0 }
+        }
+        "order" => { s.order = num_or(v, 0.0).to_i32() }
+        "gap" => {
+            let w = crimson.css.split_ws(v)
+            if w.len() > 0 {
+                if parse_len(w[0], c) is .Some(l) {
+                    s.row_gap = Len { px: l.px, pct: l.pct }
+                    s.col_gap = Len { px: l.px, pct: l.pct }
+                }
+            }
+            if w.len() > 1 { if parse_len(w[1], c) is .Some(l) { s.col_gap = Len { px: l.px, pct: l.pct } } }
+        }
+        "row-gap" | "grid-row-gap" => if parse_len(v, c) is .Some(l) { s.row_gap = Len { px: l.px, pct: l.pct } },
+        "column-gap" | "grid-column-gap" => if parse_len(v, c) is .Some(l) { s.col_gap = Len { px: l.px, pct: l.pct } },
+        "grid-template-columns" => { s.cols = if v == "none" { "" } else { "$v" } }
+        "grid-template-rows" => { s.rows = if v == "none" { "" } else { "$v" } }
+        "grid-template-areas" => { s.areas = if v == "none" { "" } else { "$v" } }
+        "grid-template" => {
+            let parts = crimson.css.split_top(v, '/')
+            if v.contains("\"") || v.contains("'") {
+                s.areas = parts[0].clone()
+                s.rows = area_rows(parts[0])
+            } else { s.rows = if v == "none" { "" } else { parts[0].clone() } }
+            if parts.len() > 1 { s.cols = parts[1].clone() }
+        }
+        "grid-area" => {
+            s.area = "$v"
+            s.col = ""
+            s.grow_row = ""
+        }
+        "grid-row-start" => { s.grow_row = "$v" }
+        "grid-row-end" => { s.grow_row = if s.grow_row.is_empty() { "auto / $v" } else { "${s.grow_row} / $v" } }
+        "grid-column" => { s.col = "$v" }
+        "grid-column-start" => { s.col = "$v" }
+        "grid-column-end" => { s.col = if s.col.is_empty() { "auto / $v" } else { "${s.col} / $v" } }
+        "grid-row" => { s.grow_row = "$v" }
+        "aspect-ratio" => {
+            let parts = crimson.css.split_top(v.replace("auto", ""), '/')
+            let a = num_or(parts[0], 0.0)
+            let b = if parts.len() > 1 { num_or(parts[1], 1.0) } else { 1.0 }
+            s.ratio = if b > 0.0 { a / b } else { 0.0 }
+        }
+        "object-fit" => { s.contain = match v { "contain" | "scale-down" => 1, "cover" => 2, _ => 0 } }
+        "border-collapse" => { s.collapse = v == "collapse" }
+        "border-spacing" => {
+            let w = crimson.css.split_ws(v)
+            if w.len() > 0 { if parse_len(w[0], c) is .Some(l) { s.spacing_t = l.px } }
+        }
+        "box-shadow" => {
+            s.shades = [Shade {}, Shade {}]
+            let k: u64 = 0
+            for part in crimson.css.split_top(v, ',') {
+                if k < 2 { if parse_shade(part, s.color, c) is .Some(x) {
+                    s.shades[k] = x
+                    k += 1
+                } }
+            }
+            s.shadow = k > 0
+        }
+        "transform" => translate(mut s, v, c),
+        "rotate" => { s.turn = angle(v) }
+        "translate" => translate(mut s, "translate(${v.trim().replace(" ", ",")})", c),
+        "background-clip" | "-webkit-background-clip" => { s.clip_text = v == "text" }
+        "-webkit-text-fill-color" => if parse_color(v, p.color) is .Some(x) { s.color = x },
+        "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => {
+            let t = Style {}
+            background(mut t, v, c)
+            s.masked = v != "none"
+            s.mask = t.bg_image.clone()
+            if !name.ends_with("image") { s.mask_at = t.place() }
+        }
+        "mask-size" | "-webkit-mask-size" => s.mask_at.sized(v, c),
+        "mask-position" | "-webkit-mask-position" => s.mask_at.moved(v, c),
+        "mask-repeat" | "-webkit-mask-repeat" => { s.mask_at.repeat = !v.contains("no-repeat") }
+        "fill" => {
+            let (k, x) = svg_paint(v, s.fill_kind, s.fill, p.color)
+            s.fill_kind = k
+            s.fill = x
+        }
+        "stroke" => {
+            let (k, x) = svg_paint(v, s.stroke_kind, s.stroke, p.color)
+            s.stroke_kind = k
+            s.stroke = x
+        }
+        "cursor" => {
+            let w = crimson.css.split_top(v, ',')
+            s.pointer = match w[w.len() - 1].trim() {
+                "pointer" => 1, "text" | "vertical-text" => 2, "default" | "none" => 3, "move" | "all-scroll" => 4, "not-allowed" | "no-drop" => 5, "crosshair" | "cell" | "zoom-in" | "zoom-out" => 6,
+                "ew-resize" | "col-resize" | "e-resize" | "w-resize" => 7, "ns-resize" | "row-resize" | "n-resize" | "s-resize" => 8, "wait" | "progress" => 9, "help" => 10, "grab" | "grabbing" => 11, _ => 0,
+            }
+        }
+        "isolation" => { if v == "isolate" { s.isolate = true } }
+        "pointer-events" => { s.nohit = v == "none" }
+        "transition" | "-webkit-transition" => transition(mut s, v)
+        "transition-duration" => {
+            s.fade = 0.0
+            for q in crimson.css.split_top(v, ',') { s.fade = std.num.max(s.fade, millis(q.trim())) }
+        }
+        "transition-delay" => { s.fade_wait = std.num.max(millis(crimson.css.split_top(v, ',')[0].trim()), 0.0) }
+        "transition-property" => {
+            s.fade_on = 0
+            for q in crimson.css.split_top(v, ',') { s.fade_on |= fade_bit(q.trim()) }
+        }
+        "user-select" | "-webkit-user-select" => { s.nosel = v == "none" }
+        "content" => { s.content = "$v" }
+        // Texts for screen readers only, hidden visually
+        "clip" => if s.pos == .Absolute && (v.contains("rect(0") || v.contains("rect(1px")) { s.hidden = true },
+        "clip-path" => if v.starts_with("inset(50%") || v.starts_with("inset(100%") { s.hidden = true },
+        _ => {}
+    }
+}
+
+priv fn svg_paint(v: str, kind: u8, cur: u32, now: u32) -> (u8, u32) {
+    if v == "none" || v == "transparent" { return (1, 0) }
+    if crimson.text.lower(v) == "currentcolor" { return (3, 0) }
+    if parse_color(v, now) is .Some(x) { (2, x) } else { (kind, cur) }
+}
+
+/// Translation and uniform scaling are supported; rotation is ignored.
+/// "45deg", ".5turn", "1rad" -> radians
+priv fn angle(v: str) -> f32 {
+    let k: f32 = if v.ends_with("turn") { 6.2831855 } else if v.ends_with("grad") { 0.015707964 } else if v.ends_with("rad") { 1.0 } else { 0.017453292 }
+    num_or(if v.starts_with("-.") { "-0${v[1..]}" } else { "$v" }, 0.0) * k
+}
+
+priv fn translate(mut s: Style, v: str, c: Ctx) {
+    s.moved = v != "none"
+    s.move_x = Len {}
+    s.move_y = Len {}
+    s.scale = 1.0
+    s.turn = 0.0
+    for w in crimson.css.split_ws(v) {
+        let open = w.find("(") catch { _ => { continue } }
+        if !w.ends_with(")") { continue }
+        let args = crimson.css.split_top(w[open + 1..w.len() - 1], ',')
+        let a = parse_len(args[0], c) ?? Len {}
+        match w[..open] {
+            "translate" | "translate3d" => {
+                s.move_x = a
+                if args.len() > 1 { s.move_y = parse_len(args[1], c) ?? Len {} }
+            }
+            "rotate" | "rotateZ" => { s.turn = angle(args[0]) }
+            "translateX" => { s.move_x = a }
+            "translateY" => { s.move_y = a }
+            "scale" | "scale3d" => {
+                let (k, used) = crimson.text.number(args[0], 0)
+                if used > 0 && k <= 0.0 { s.hidden = true } else if used > 0 && k < 20.0 { s.scale = k.to_f32() }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Row heights in "\"a b\" 40px \"c d\""; a row without a height is auto.
+priv fn area_rows(v: str) -> str {
+    let out = ""
+    let rest = ""
+    let inside: u8 = 0
+    let any = false
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if inside != 0 {
+            if b == inside { inside = 0 }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            if any { out = "$out ${if rest.trim().is_empty() { "auto" } else { rest.trim() }}" }
+            any = true
+            rest = ""
+            inside = b
+            continue
+        }
+        rest.push(v[i..i + 1])
+    }
+    "$out ${if rest.trim().is_empty() { "auto" } else { rest.trim() }}"
+}
+
+/// Values of a color function; commas and slashes inside nested brackets are kept.
+priv fn color_args(list: str) -> Vec<str> {
+    let t = std.bytes.Bytes.new()
+    let deep: u32 = 0
+    for i in 0..list.len() {
+        let b = list.byte(i)
+        if b == '(' { deep += 1 } else if b == ')' && deep > 0 { deep -= 1 }
+        t.push_byte(if deep == 0 && (b == ',' || b == '/') { ' ' } else { b })
+    }
+    crimson.css.split_ws(t.to_str() catch { _ => "" })
+}
+
+priv fn num_or(raw: str, fb: f32) -> f32 {
+    let v = raw.trim()
+    let t = if v.starts_with(".") { "0$v" } else { "$v" }
+    let (n, used) = crimson.text.number(t, 0)
+    if used > 0 { n.to_f32() } else { fb }
+}
+
+priv fn bg_pos(v: str, c: Ctx) -> Len {
+    match v {
+        "left" | "top" => Len {}, "center" => Len { pct: 0.5 }, "right" | "bottom" => Len { pct: 1.0 },
+        _ => parse_len(v, c) ?? Len {},
+    }
+}
+
+priv fn Style.place(s: Style) -> Place { Place { cover: s.bg_cover, repeat: s.bg_repeat, x: s.bg_x, y: s.bg_y, w: s.bg_w, h: s.bg_h } }
+priv fn Style.set_place(mut s: Style, q: Place) {
+    s.bg_cover = q.cover
+    s.bg_repeat = q.repeat
+    s.bg_x = q.x
+    s.bg_y = q.y
+    s.bg_w = q.w
+    s.bg_h = q.h
+}
+
+/// Size of the last layer: cover, contain, or width and height.
+priv fn Place.sized(mut q: Place, v: str, c: Ctx) {
+    let layers = crimson.css.split_top(v, ',')
+    let last = layers[layers.len() - 1].trim()
+    q.cover = if last == "cover" { 1 } else if last == "contain" { 2 } else { 0 }
+    let w = crimson.css.split_ws(last)
+    q.w = if w.len() > 0 { parse_len(w[0], c) ?? AUTO } else { AUTO }
+    q.h = if w.len() > 1 { parse_len(w[1], c) ?? AUTO } else { AUTO }
+}
+
+/// Place of the last layer; a lone "top" or "bottom" is vertical.
+priv fn Place.moved(mut q: Place, v: str, c: Ctx) {
+    let layers = crimson.css.split_top(v, ',')
+    let w = crimson.css.split_ws(layers[layers.len() - 1])
+    if w.is_empty() { return }
+    let up = w[0] == "top" || w[0] == "bottom" || (w.len() == 2 && (w[1] == "left" || w[1] == "right"))
+    let second = if w.len() > 1 { bg_pos(w[1], c) } else { Len { pct: 0.5 } }
+    q.x = if up { second } else { bg_pos(w[0], c) }
+    q.y = if up { bg_pos(w[0], c) } else { second }
+}
+
+/// Separates place and size written together, as in "center/20px".
+priv fn slashed(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in crimson.css.split_ws(v) {
+        if w.contains("(") || !w.contains("/") {
+            out.push(w.clone())
+            continue
+        }
+        let parts = w.split("/")
+        for i in 0..parts.len() {
+            if i > 0 { out.push("/") }
+            if !parts[i].is_empty() { out.push(parts[i].clone()) }
+        }
+    }
+    out
+}
+
+priv fn background(mut s: Style, v: str, c: Ctx) {
+    let layers = crimson.css.split_top(v, ',')
+    let pos = ""
+    // At most two words after "/" are the size
+    let left: u32 = 0
+    let size = ""
+    for w in slashed(layers[layers.len() - 1]) {
+        if left > 0 && (w == "auto" || w == "cover" || w == "contain" || parse_len(w, c) is .Some(_)) {
+            size = if size.is_empty() { w.clone() } else { "$size $w" }
+            left -= 1
+            let q = s.place()
+            q.sized(size, c)
+            s.set_place(q)
+            continue
+        }
+        left = if w == "/" { 2 } else { 0 }
+        if crimson.text.at_ci(w, 0, "url(") {
+            if crimson.css.url_of(w) is .Some(u) { s.bg_image = u }
+        } else if w.contains("gradient(") {
+            gradient(mut s, w)
+        } else if w == "no-repeat" {
+            s.bg_repeat = false
+        } else if w == "center" || w == "left" || w == "right" || w == "top" || w == "bottom" || crimson.text.is_digit(w.byte(0)) {
+            pos = if pos.is_empty() { w.clone() } else { "$pos $w" }
+            let q = s.place()
+            q.moved(pos, c)
+            s.set_place(q)
+        } else if w.ends_with("cover") {
+            s.bg_cover = 1
+        } else if w.ends_with("contain") {
+            s.bg_cover = 2
+        } else if parse_color(w, s.color) is .Some(x) {
+            s.bg = x
+        }
+    }
+    if layers.len() > 1 {
+        for l in layers {
+            if l.starts_with("url(") && s.bg_image.is_empty() {
+                for w in crimson.css.split_ws(l) { if w.starts_with("url(") { if crimson.css.url_of(w) is .Some(u) { s.bg_image = u } } }
+            }
+        }
+    }
+}
+
+/// Reduces a linear gradient to its first and last color.
+priv fn gradient(mut s: Style, w: str) {
+    let a = w.find("(") catch { _ => return }
+    let e = std.text.rfind(w, ")") catch { _ => return }
+    if e <= a { return }
+    let args = crimson.css.split_top(w[a + 1..e], ',')
+    let cols: Vec<u32> = []
+    for x in args {
+        let parts = crimson.css.split_ws(x)
+        if parts.len() > 0 { if parse_color(parts[0], s.color) is .Some(col) { cols.push(col) } }
+    }
+    if cols.is_empty() { return }
+    s.bg = cols[0]
+    s.grad = cols[cols.len() - 1]
+    s.grad_row = args[0].contains("right") || args[0].contains("left") || args[0].starts_with("90deg") || args[0].starts_with("270deg")
+    if args[0] == "to top" || args[0] == "to left" || args[0].starts_with("270deg") {
+        let t = s.bg
+        s.bg = s.grad
+        s.grad = t
+    }
+}
+
+priv fn family_of(v: str, cur: Family) -> Family {
+    for f in crimson.css.split_top(crimson.text.lower(v), ',') {
+        let n = f.replace("\"", "").replace("'", "")
+        if n.contains("mono") || n.contains("courier") || n.contains("consol") || n == "menlo" || n == "monaco" { return .Mono }
+        if n.contains("sans") || n.contains("arial") || n.contains("helvetica") || n.contains("verdana") || n.contains("segoe") || n == "system-ui" || n.contains("tahoma") { return .Sans }
+        if n == "serif" || n.contains("georgia") || n.contains("times") || n.contains("garamond") || n.contains("palatino") || n.contains("cambria") { return .Serif }
+    }
+    // None was recognized: the browser's default
+    if v.is_empty() { cur } else { .Serif }
+}
+
+priv fn font_short(mut s: Style, v: str, c: Ctx, p: Style) {
+    s.bold = false
+    s.weight = 400
+    s.italic = false
+    let w = crimson.css.split_ws(v.replace(" / ", "/").replace("/ ", "/").replace(" /", "/"))
+    for i in 0..w.len() {
+        let x = w[i].clone()
+        if x == "bold" || x == "bolder" || x == "600" || x == "700" || x == "800" || x == "900" { s.bold = true
+            s.weight = 700
+            continue }
+        if x == "italic" || x == "oblique" { s.italic = true
+            continue }
+        if x == "normal" || x == "small-caps" || x == "100" || x == "200" || x == "300" || x == "400" || x == "500" {
+            if x.byte(0) <= '9' { s.weight = crimson.text.parse_u32(x, 400) }
+            continue
+        }
+        let slash = x.find("/") catch { _ => x.len() }
+        apply(mut s, "font-size", x[..slash], c, p)
+        s.lh = 0.0
+        if slash + 1 < x.len() { apply(mut s, "line-height", x[slash + 1..], c, p) }
+        let rest = ""
+        for k in i + 1..w.len() {
+            rest.push(w[k])
+            rest.push(" ")
+        }
+        s.family = family_of(rest, s.family)
+        s.mono = rest.trim() == "monospace"
+        return
+    }
+}
+
+// ---------------------------------------------------------------- style from attributes
+
+priv fn attr_len(v: str) -> Option<Len> {
+    let (n, used) = crimson.text.number(v.trim(), 0)
+    if used == 0 { return .None }
+    if v.contains("%") { .Some(Len { pct: n.to_f32() / 100.0 }) } else { .Some(Len { px: n.to_f32() }) }
+}
+
+priv fn presentational(d: crimson.dom.Doc, n: u32, mut s: Style, c: Ctx, p: Style) {
+    let k = n.to_u64()
+    let tag = d.nodes[k].tag.clone()
+    for i in 0..d.nodes[k].attrs.len() {
+        let v = d.nodes[k].attrs[i].value.clone()
+        match d.nodes[k].attrs[i].name {
+            "bgcolor" => {
+                let col = if v.len() == 6 && !v.starts_with("#") { parse_color("#$v", 0) ?? (parse_color(v, 0) ?? 0) } else { parse_color(v, 0) ?? 0 }
+                s.bg = col
+            }
+            "background" => if tag == "body" || tag == "table" || tag == "td" { s.bg_image = v },
+            "color" => if tag == "font" { if parse_color(v, 0) is .Some(x) { s.color = x } },
+            "text" => if tag == "body" { if parse_color(v, 0) is .Some(x) { s.color = x } },
+            "face" => if tag == "font" { s.family = family_of(v, s.family) },
+            "size" => if tag == "font" {
+                let (q, _) = crimson.text.number(v, 0)
+                let lvl = if v.starts_with("+") || v.starts_with("-") { 3.0 + q } else { q }
+                s.size = if lvl <= 1.0 { 10.0 } else if lvl < 3.0 { 13.0 } else if lvl < 4.0 { 16.0 } else if lvl < 5.0 { 18.0 } else if lvl < 6.0 { 24.0 } else if lvl < 7.0 { 32.0 } else { 48.0 }
+            },
+            "width" => match tag { "img" | "table" | "td" | "th" | "hr" | "iframe" | "video" | "canvas" | "svg" | "col" | "embed" => if attr_len(v) is .Some(l) { s.w = l }, _ => {} },
+            "height" => match tag { "img" | "table" | "td" | "th" | "tr" | "iframe" | "video" | "canvas" | "svg" | "embed" => if attr_len(v) is .Some(l) { s.h = l }, _ => {} },
+            "align" => {
+                let a = crimson.text.lower(v)
+                if tag == "img" || tag == "table" {
+                    if a == "left" { s.float = .Left }
+                    if a == "right" { s.float = .Right }
+                    if a == "center" {
+                        s.margin[1] = AUTO
+                        s.margin[3] = AUTO
+                    }
+                    if a == "middle" || a == "absmiddle" { s.valign = 2 }
+                } else {
+                    s.align = align_of(a)
+                }
+            }
+            "valign" => { s.valign = match crimson.text.lower(v) { "top" => 1, "bottom" => 3, _ => 2 } }
+            "border" => if tag == "table" || tag == "img" {
+                let (q, _) = crimson.text.number(v, 0)
+                for e in 0..4 {
+                    s.bon[e] = q > 0.0
+                    s.bw[e] = std.num.max(q.to_f32(), 0.0)
+                    s.bc[e] = 0xff808080
+                    s.bc_set[e] = true
+                }
+            },
+            "cellspacing" => if tag == "table" { s.spacing_t = num_or(v, 2.0) },
+            "nowrap" => if tag == "td" || tag == "th" { s.ws = .NoWrap },
+            "hidden" => { s.display = .None }
+            "type" => if tag == "ol" { s.list = match v { "a" => 5, "A" => 6, "i" => 7, "I" => 8, _ => 4 } },
+            _ => {}
+        }
+    }
+    if tag == "td" || tag == "th" {
+        let t = d.closest(n, "table")
+        if t != crimson.dom.NONE {
+            if d.attr(t, "cellpadding") is .Some(v) {
+                for e in 0..4 { s.padding[e] = Len { px: num_or(v, 1.0) } }
+            }
+            if d.attr(t, "border") is .Some(v) {
+                if num_or(v, 0.0) > 0.0 {
+                    for e in 0..4 {
+                        s.bon[e] = true
+                        s.bw[e] = 1.0
+                        s.bc[e] = 0xff808080
+                        s.bc_set[e] = true
+                    }
+                }
+            }
+        }
+    }
+    let _ = c
+    let _ = p
+}
+
+// ---------------------------------------------------------------- cascade
+
+/// The UA sheet; parsed once and kept.
+pub fn ua_sheet() -> crimson.css.Sheet {
+    let sh = crimson.css.Sheet {}
+    let imp: Vec<str> = []
+    sh.add_css(UA, crimson.css.Env { width: 1000.0, height: 800.0 }, mut imp)
+    sh
+}
+
+priv fn Styles.run_block(mut t: Styles, mut s: Style, decls: Vec<crimson.css.Decl>, important: bool, c: Ctx, p: Style, size_pass: bool) {
+    for i in 0..decls.len() {
+        if decls[i].important != important { continue }
+        let name = decls[i].name
+        let is_size = name == "font-size" || name == "font" || name == "color" || name == "font-family" || name == "font-weight" || name == "font-style"
+        if is_size != size_pass || name.starts_with("--") { continue }
+        if decls[i].value.contains("var(") {
+            let .Some(v) = t.subst(s.vars, decls[i].value, 0) else { continue }
+            // A shorthand with var() can be expanded now
+            let more = crimson.css.parse_decls("$name:$v")
+            for q in more {
+                apply(mut s, q.name, q.value, c, p)
+                if t.fams.len() > 0 { t.family(mut s, q.name, q.value, p) }
+            }
+        } else {
+            apply(mut s, name, decls[i].value, c, p)
+            if t.fams.len() > 0 { t.family(mut s, name, decls[i].value, p) }
+        }
+    }
+}
+
+/// Marks whether the page's own font is in the family list.
+priv fn Styles.family(t: Styles, mut s: Style, name: str, v: str, p: Style) {
+    if name != "font-family" && name != "font" { return }
+    if v == "inherit" || v == "unset" {
+        s.web = p.web
+        return
+    }
+    s.web = 0
+    let short = name == "font"
+    for raw in crimson.css.split_top(crimson.text.lower(v), ',') {
+        let n = raw.replace("\"", "").replace("'", "").trim().clone()
+        for i in 0..t.fams.len() {
+            if n == t.fams[i] || (short && n.ends_with(" ${t.fams[i]}")) {
+                s.web = i.to_u32() + 1
+                return
+            }
+        }
+        // If a family found on the system comes first, no web font is needed
+        match n { "arial" | "helvetica" | "sans-serif" | "serif" | "monospace" | "times new roman" | "times" | "consolas" => return, _ => {} }
+    }
+}
+
+/// The text of everything that decides a style.
+priv fn memo_key(d: crimson.dom.Doc, n: u32, uh: Vec<crimson.css.Hit>, ah: Vec<crimson.css.Hit>, pid: u32, pseudo: str) -> str {
+    let k = n.to_u64()
+    let key = ""
+    std.text.push_u64(mut key, pid.to_u64())
+    for h in uh {
+        key.push(",")
+        std.text.push_u64(mut key, h.block.to_u64())
+    }
+    key.push(";")
+    for h in ah {
+        key.push(",")
+        std.text.push_u64(mut key, h.block.to_u64())
+    }
+    key.push(";")
+    let tag = d.nodes[k].tag
+    key.push(tag)
+    if !pseudo.is_empty() {
+        key.push(pseudo)
+        return key
+    }
+    for i in 0..d.nodes[k].attrs.len() {
+        let name = d.nodes[k].attrs[i].name
+        let own = match name { "style" | "bgcolor" | "background" | "color" | "text" | "face" | "size" | "width" | "height" | "align" | "valign" | "border" | "cellspacing" | "nowrap" | "hidden" | "type" => true,
+            "data-src" | "data-original" | "data-lazy-src" | "data-lazy" => !d.live, _ => false }
+        if own {
+            key.push("\x1f")
+            key.push(name)
+            key.push("=")
+            key.push(d.nodes[k].attrs[i].value)
+        }
+    }
+    if tag == "td" || tag == "th" {
+        let t = d.closest(n, "table")
+        if t != crimson.dom.NONE {
+            key.push("\x1e")
+            key.push(d.attr_or(t, "cellpadding", "-"))
+            key.push("\x1e")
+            key.push(d.attr_or(t, "border", "-"))
+        }
+    }
+    key
+}
+
+/// The style of an element and its index in the cache.
+priv fn Styles.compute(mut t: Styles, d: crimson.dom.Doc, n: u32, ua: crimson.css.Sheet, author: crimson.css.Sheet, st: crimson.css.State, up: crimson.css.Sieve, p: Style, pid: u32, vw: f32, vh: f32, rem: f32, pseudo: str) -> (Style, u32) {
+    let uh = ua.collect(d, n, st, pseudo, up)
+    let ah = author.collect(d, n, st, pseudo, up)
+    if pid == LOOSE { return (t.compute_new(d, n, ua, author, uh, ah, p, vw, vh, rem, pseudo), LOOSE) }
+    let key = memo_key(d, n, uh, ah, pid, pseudo)
+    if t.memo.at.lookup(key) is .Some(i) { return (t.memo.list[i.to_u64() - 1].clone(), i) }
+    let s = t.compute_new(d, n, ua, author, uh, ah, p, vw, vh, rem, pseudo)
+    t.memo.list.push(s.clone())
+    let i = t.memo.list.len().to_u32()
+    t.memo.at.insert(move key, i)
+    (s, i)
+}
+
+priv fn Styles.compute_new(mut t: Styles, d: crimson.dom.Doc, n: u32, ua: crimson.css.Sheet, author: crimson.css.Sheet, uh: Vec<crimson.css.Hit>, ah: Vec<crimson.css.Hit>, p: Style, vw: f32, vh: f32, rem: f32, pseudo: str) -> Style {
+    let s = p.child()
+    let inline: Vec<crimson.css.Decl> = []
+    if pseudo.is_empty() { if d.attr(n, "style") is .Some(v) { inline = crimson.css.parse_decls(v) } }
+    // Custom properties first: var() on the same element must see them
+    let map: Map<str, str> = Map.new()
+    for h in ah {
+        for x in author.blocks[h.block.to_u64()] { if x.name.starts_with("--") { map.insert(x.name.clone(), x.value.clone()) } }
+    }
+    for x in inline { if x.name.starts_with("--") { map.insert(x.name.clone(), x.value.clone()) } }
+    if map.len() > 0 {
+        t.scopes.push(Scope { parent: s.vars, map: move map })
+        s.vars = t.scopes.len().to_u32()
+    }
+    let c = Ctx { em: p.size, rem, vw, vh }
+    for pass in 0..2 {
+        let sizes = pass == 0
+        if !sizes {
+            // The default size of bare monospace is 13 pixels, not 16
+            if !s.sized && s.mono != p.mono { s.size *= if s.mono { 0.8125 } else { 1.0 / 0.8125 } }
+            c = Ctx { em: s.size, rem, vw, vh }
+        }
+        for h in uh { t.run_block(mut s, ua.blocks[h.block.to_u64()], false, c, p, sizes) }
+        let ua_style = if s.native { s.clone() } else { Style {} }
+        if pseudo.is_empty() && !sizes { presentational_layout(d, n, mut s, c, p) }
+        if pseudo.is_empty() && sizes { presentational_text(d, n, mut s, c, p) }
+        for h in ah { t.run_block(mut s, author.blocks[h.block.to_u64()], false, c, p, sizes) }
+        t.run_block(mut s, inline, false, c, p, sizes)
+        for h in ah { t.run_block(mut s, author.blocks[h.block.to_u64()], true, c, p, sizes) }
+        t.run_block(mut s, inline, true, c, p, sizes)
+        // If the page touched the border or background, the built-in look is dropped
+        if s.native && !sizes {
+            for i in 0..4 { if s.bw[i] != ua_style.bw[i] || s.bon[i] != ua_style.bon[i] || s.bc[i] != ua_style.bc[i] { s.native = false } }
+            if s.bg != ua_style.bg || s.radius != ua_style.radius { s.native = false }
+        }
+    }
+    s.own_none = s.display == .None
+    if s.clip_text {
+        if (s.color >> 24) == 0 && s.bg != 0 { s.color = s.bg }
+        s.bg = 0
+        s.grad = 0
+        s.bg_image = ""
+    }
+    // Scripts aren't running: boxes in the flow with opacity:0 wait for a script to reveal them, so always show them
+    // Boxes floating on top (popups etc.) stay hidden; except the page's header and menu
+    if d.live && d.nodes[n.to_u64()].tag == "noscript" { s.display = .None }
+    if s.opacity <= 0.01 && pseudo.is_empty() && !d.live {
+        let mark = match d.nodes[n.to_u64()].tag { "header" | "nav" | "main" | "footer" | "section" | "article" => true,
+            // A lazily loaded image whose placeholder is hidden: we load its real address anyway
+            "img" => d.has(n, "data-src") || d.has(n, "data-original") || d.has(n, "data-lazy-src") || d.has(n, "data-lazy"), _ => false }
+        if mark || (s.pos != .Absolute && s.pos != .Fixed) { s.opacity = 1.0 }
+    }
+    if s.masked {
+        if !s.mask.is_empty() && s.bg_image.is_empty() && (s.bg >> 24) != 0 {
+            s.ink = s.bg
+            s.bg_image = std.mem.replace(mut s.mask, "")
+            let q = s.mask_at
+            s.set_place(q)
+        }
+        s.bg = 0
+        s.grad = 0
+    }
+    if (s.float != .None || s.pos == .Absolute || s.pos == .Fixed) && s.display != .None {
+        s.display = match s.display { .Inline | .InlineBlock => .Block, .InlineFlex => .Flex, _ => s.display }
+    }
+    s
+}
+
+/// Color and size are applied in the first pass, the rest in the second.
+priv fn presentational_text(d: crimson.dom.Doc, n: u32, mut s: Style, c: Ctx, p: Style) {
+    let q = s.clone()
+    presentational(d, n, mut q, c, p)
+    s.color = q.color
+    s.size = q.size
+}
+priv fn presentational_layout(d: crimson.dom.Doc, n: u32, mut s: Style, c: Ctx, p: Style) {
+    if d.nodes[n.to_u64()].attrs.is_empty() && d.nodes[n.to_u64()].tag != "td" && d.nodes[n.to_u64()].tag != "th" { return }
+    let color = s.color
+    let size = s.size
+    presentational(d, n, mut s, c, p)
+    s.color = color
+    s.size = size
+}
+
+/// Turns a `content` value into text.
+priv fn content_text(d: crimson.dom.Doc, n: u32, v: str) -> Option<str> {
+    if v.is_empty() || v == "none" || v == "normal" { return .None }
+    let out = ""
+    for w in crimson.css.split_ws(v) {
+        let q = w.byte(0)
+        if q == '"' || q == '\'' {
+            if w.len() < 2 { continue }
+            let i: u64 = 1
+            let body = w[1..w.len() - 1]
+            i = 0
+            while i < body.len() {
+                if body.byte(i) == '\\' && i + 1 < body.len() {
+                    i += 1
+                    let val: u32 = 0
+                    let a = i
+                    while i < body.len() && i - a < 6 && crimson.css.hex_digit(body.byte(i)) < 16 {
+                        val = val * 16 + crimson.css.hex_digit(body.byte(i)).to_u32()
+                        i += 1
+                    }
+                    if i == a { continue }
+                    // A space instead of private-use icon fonts
+                    if val >= 0xe000 && val <= 0xf8ff { val = 0x20 }
+                    if val == 0 || val > 0x10ffff || (val >= 0xd800 && val < 0xe000) { val = 0xfffd }
+                    std.text.push_scalar(mut out, val)
+                    if i < body.len() && body.byte(i) == ' ' { i += 1 }
+                } else {
+                    let a = i
+                    while i < body.len() && body.byte(i) != '\\' { i += 1 }
+                    if i == a { break }
+                    out.push(body[a..i])
+                }
+            }
+        } else if w.starts_with("attr(") && w.len() > 6 {
+            out.push(d.attr_or(n, w[5..w.len() - 1].trim(), ""))
+        } else if w == "open-quote" { out.push("“") } else if w == "close-quote" { out.push("”") }
+    }
+    .Some(out)
+}
+
+/// Styles the whole document; adds temporary nodes for ::before/::after.
+pub fn style_all(mut d: crimson.dom.Doc, ua: crimson.css.Sheet, author: crimson.css.Sheet, st: crimson.css.State, vw: f32, vh: f32) -> Styles { style_again(mut d, ua, author, st, vw, vh, Styles {}) }
+
+/// Styling again with the same rules: the computed ones in `old` are used.
+pub fn style_again(mut d: crimson.dom.Doc, ua: crimson.css.Sheet, author: crimson.css.Sheet, st: crimson.css.State, vw: f32, vh: f32, move old: Styles) -> Styles {
+    let t = Styles {}
+    if old.memo.list.len() < MEMO_MAX {
+        t.memo = std.mem.replace(mut old.memo, Memo {})
+        t.scopes = std.mem.take(mut old.scopes)
+    }
+    t.base_nodes = d.nodes.len()
+    for i in 0..author.faces.len() { if !t.fams.contains(author.faces[i].family) { t.fams.push(author.faces[i].family.clone()) } }
+    for _i in 0..d.nodes.len() { t.list.push(Style { display: .None }) }
+    let root = Style {}
+    walk(mut t, mut d, 0, ua, author, st, crimson.css.Sieve {}, root, 0, vw, vh, 16.0, 0)
+    t
+}
+
+/// Removes the pseudo nodes of the previous styling.
+pub fn unstyle(mut d: crimson.dom.Doc, base: u64) {
+    if base == 0 || d.nodes.len() <= base { return }
+    for i in 0..base {
+        let has = false
+        for k in d.nodes[i].kids { if k.to_u64() >= base { has = true } }
+        if has { d.nodes[i].kids.retain { k => k.to_u64() < base } }
+    }
+    d.nodes.truncate(base)
+}
+
+priv fn walk(mut t: Styles, mut d: crimson.dom.Doc, n: u32, ua: crimson.css.Sheet, author: crimson.css.Sheet, st: crimson.css.State, up: crimson.css.Sieve, p: Style, pid: u32, vw: f32, vh: f32, rem: f32, depth: u32) {
+    let k = n.to_u64()
+    if d.nodes[k].tag.is_empty() {
+        let s = p.child()
+        t.list[k] = move s
+        return
+    }
+    let (s, id) = t.compute(d, n, ua, author, st, up, p, pid, vw, vh, rem, "")
+    let r = if n == 0 { s.size } else { rem }
+    if s.display != .None && d.has(n, "placeholder") && !author.collect(d, n, st, "placeholder", up).is_empty() {
+        let (q, _) = t.compute(d, n, ua, author, st, up, s, id, vw, vh, rem, "placeholder")
+        s.faint = q.color
+        id = LOOSE
+    }
+    if s.display != .None && depth < 380 {
+        let before = pseudo_node(mut t, mut d, n, ua, author, st, up, s, id, vw, vh, r, "before")
+        let after = pseudo_node(mut t, mut d, n, ua, author, st, up, s, id, vw, vh, r, "after")
+        let down = up
+        down.add(d.nodes[k])
+        for i in 0..d.nodes[k].kids.len() { walk(mut t, mut d, d.nodes[k].kids[i], ua, author, st, down, s, id, vw, vh, r, depth + 1) }
+        if before != crimson.dom.NONE {
+            let kids: Vec<u32> = [before]
+            for x in d.nodes[k].kids { kids.push(x) }
+            d.nodes[k].kids = move kids
+        }
+        if after != crimson.dom.NONE { d.nodes[k].kids.push(after) }
+    }
+    t.list[k] = move s
+}
+
+priv fn pseudo_node(mut t: Styles, mut d: crimson.dom.Doc, n: u32, ua: crimson.css.Sheet, author: crimson.css.Sheet, st: crimson.css.State, up: crimson.css.Sieve, s: Style, pid: u32, vw: f32, vh: f32, rem: f32, which: str) -> u32 {
+    let hits = author.collect(d, n, st, which, up)
+    let uh = ua.collect(d, n, st, which, up)
+    if hits.is_empty() && uh.is_empty() { return crimson.dom.NONE }
+    let (ps, _) = t.compute(d, n, ua, author, st, up, s, pid, vw, vh, rem, which)
+    let resolved = t.subst(ps.vars, ps.content, 0) ?? ""
+    let .Some(text) = content_text(d, n, resolved) else { return crimson.dom.NONE }
+    if ps.display == .None { return crimson.dom.NONE }
+    let inner = ps.child()
+    let id = d.nodes.len().to_u32()
+    d.nodes.push(crimson.dom.Node { tag: "::$which", parent: n })
+    t.list.push(move ps)
+    if !text.is_empty() {
+        d.nodes.push(crimson.dom.Node { text: move text, parent: id })
+        d.nodes[id.to_u64()].kids.push(id + 1)
+        t.list.push(move inner)
+    }
+    id
+}
+
+const UA: str = r#"
+html,body,div,p,h1,h2,h3,h4,h5,h6,ul,ol,dl,dt,dd,article,section,nav,header,footer,main,aside,figure,figcaption,
+address,blockquote,pre,form,fieldset,hr,center,details,summary,menu,dir,legend,search,hgroup,optgroup,noscript,frameset,noframes,dialog{display:block}
+head,script,style,title,meta,link,base,template,param,datalist,area,source,track,audio,object embed,colgroup,col,math annotation,rp{display:none}
+dialog:not([open]){display:none}
+body{margin:8px}
+p,dl,blockquote,figure,pre,ul,ol,menu,dir{margin-top:1em;margin-bottom:1em}
+blockquote,figure{margin-left:40px;margin-right:40px}
+ul,ol,menu,dir{padding-left:40px}
+ul ul,ul ol,ol ul,ol ol{margin-top:0;margin-bottom:0}
+li{display:list-item}
+ol{list-style-type:decimal}
+ul{list-style-type:disc} ul ul{list-style-type:circle} ul ul ul{list-style-type:square}
+dd{margin-left:40px}
+h1{font-size:2em;font-weight:bold;margin:.67em 0}
+h2{font-size:1.5em;font-weight:bold;margin:.83em 0}
+h3{font-size:1.17em;font-weight:bold;margin:1em 0}
+h4{font-weight:bold;margin:1.33em 0}
+h5{font-size:.83em;font-weight:bold;margin:1.67em 0}
+h6{font-size:.67em;font-weight:bold;margin:2.33em 0}
+b,strong,th{font-weight:bold}
+i,em,cite,var,dfn,address{font-style:italic}
+u,ins{text-decoration:underline} s,strike,del{text-decoration:line-through}
+code,kbd,samp,tt,pre,textarea{font-family:monospace}
+pre{white-space:pre}
+small{font-size:smaller} big{font-size:larger}
+sub{vertical-align:sub;font-size:smaller} sup{vertical-align:super;font-size:smaller}
+mark{background:#ff0;color:#000}
+center{text-align:center}
+a:link{color:#0645c8;text-decoration:underline;cursor:pointer}
+hr{border:1px solid #aaa;margin:.5em auto;height:0;box-sizing:border-box}
+table{display:table;border-spacing:2px;text-align:left;box-sizing:border-box}
+caption{display:table-caption;text-align:center}
+tr{display:table-row} thead,tbody,tfoot{display:table-row-group}
+td,th{display:table-cell;padding:1px;vertical-align:middle}
+th{text-align:center}
+img,video,canvas,iframe,embed,object,svg{display:inline-block}
+input,textarea,select,button{display:inline-block;font-size:13.333px;color:#111;font-family:sans-serif;font-weight:normal;font-style:normal;
+text-align:left;line-height:normal;text-transform:none;white-space:nowrap;letter-spacing:0;text-decoration:none}
+input,textarea,select{background:#fff;border:2px solid #767676;padding:1px 2px;border-radius:2px;-crimson-native:1}
+textarea{border-width:1px;padding:2px}
+select{border-width:1px;padding:1px 0 1px 4px;box-sizing:border-box}
+input[type=range]{border:0;padding:0;margin:2px;background:none}
+button,input[type=submit],input[type=button],input[type=reset]{background:#efefef;border:2px solid #767676;padding:1px 6px;border-radius:3px;text-align:center;cursor:default;-crimson-native:1}
+input[type=checkbox],input[type=radio]{width:13px;height:13px;padding:0;margin:3px 4px;box-sizing:border-box;vertical-align:middle}
+input[type=radio]{border-radius:7px}
+input[type=hidden]{display:none}
+input[type=image]{border:0;padding:0}
+textarea{white-space:pre-wrap}
+fieldset{border:2px solid #c0c0c0;padding:.35em .75em .625em;margin:0 2px}
+option{display:none}
+summary{cursor:pointer;font-weight:bold}
+details:not([open])>*:not(summary){display:none}
+q::before{content:"\201c"} q::after{content:"\201d"}
+"#
+
+test "length and calc" {
+    let c = Ctx { em: 20.0, rem: 16.0, vw: 1000.0, vh: 500.0 }
+    assert parse_len("1.5em", c) == .Some(Len { px: 30.0 })
+    assert parse_len("50%", c) == .Some(Len { pct: 0.5 })
+    assert parse_len("calc(100% - 2 * 10px)", c) == .Some(Len { px: -20.0, pct: 1.0 })
+    assert parse_len("clamp(1rem, 5vw, 40px)", c) == .Some(Len { px: 40.0 })
+    assert parse_len("min(100%, 600px)", c) == .Some(Len { pct: 1.0, hi: 600.0 })
+    assert parse_len(".5em", c) == .Some(Len { px: 10.0 })
+    assert parse_len("12", c) == .None
+    assert parse_len("calc((", c) == .None
+}
+
+test "colors" {
+    assert parse_color("#fff", 0) == .Some(0xffffffff)
+    assert parse_color("#11223380", 0) == .Some(0x80112233)
+    assert parse_color("rgba(255, 0, 0, .5)", 0) == .Some(0x80ff0000)
+    assert parse_color("rgb(0 128 0 / 100%)", 0) == .Some(0xff008000)
+    assert parse_color("hsl(120, 100%, 50%)", 0) == .Some(0xff00ff00)
+    assert parse_color("tomato", 0) == .Some(0xffff6347)
+    assert parse_color("oklch(100% 0 0)", 0) == .Some(0xffffffff)
+    assert parse_color("nope", 0) == .None
+}
+
+priv fn styled(html: str, css: str) -> (crimson.dom.Doc, Styles) {
+    let d = crimson.html.parse(html)
+    let sh = crimson.css.Sheet {}
+    let imp: Vec<str> = []
+    sh.add_css(css, crimson.css.Env { width: 1000.0, height: 800.0 }, mut imp)
+    let t = style_all(mut d, ua_sheet(), sh, crimson.css.State {}, 1000.0, 800.0)
+    (d, t)
+}
+
+test "cascade, inheritance, var and !important" {
+    let (d, t) = styled("<div class=a id=i style='color:blue'><p>x</p></div>", ":root{--c:#010203;--p:4px 8px} .a{color:red!important;padding:var(--p)} #i{color:green} p{background:var(--none, var(--c));font-size:2em;margin:1em}")
+    let div = d.nodes[2].kids[0].to_u64()
+    let p = d.nodes[div].kids[0].to_u64()
+    assert t.list[div].color == 0xffff0000
+    assert t.list[p].color == 0xffff0000
+    assert t.list[div].padding[1].px == 8.0
+    assert t.list[p].bg == 0xff010203
+    assert t.list[p].size == 32.0 && t.list[p].margin[0].px == 32.0
+}
+
+test "::before content is added and removed" {
+    let (d, t) = styled("<p>x</p>", "p::before{content:'\\2192 '} p:first-child{color:red}")
+    let p = d.nodes[2].kids[0].to_u64()
+    assert d.text_of(p.to_u32()) == "→x"
+    unstyle(mut d, t.base_nodes)
+    assert d.text_of(p.to_u32()) == "x"
+}
+
+test "corner, shadow and placeholder color" {
+    let (_, t) = styled("<input class=a placeholder=x><p class=b>y</p>", ".a{border-radius:24px 0 0 24px;box-shadow:0 3px 6px rgba(0,0,0,.5), inset 0 0 2px red} .a::-webkit-input-placeholder{color:#f00} .b{border-bottom-left-radius:5px;box-shadow:none}")
+    let seen: u32 = 0
+    for i in 0..t.list.len() {
+        if t.list[i].display != .None && t.list[i].radius.px == 24.0 {
+            assert t.list[i].square == 6 && t.list[i].shades[0].y == 3.0 && t.list[i].shades[0].blur == 6.0 && t.list[i].shades[1].color == 0 && t.list[i].faint == 0xffff0000
+            seen += 1
+        }
+        if t.list[i].display != .None && t.list[i].radius.px == 5.0 {
+            assert t.list[i].square == 7 && !t.list[i].shadow
+            seen += 1
+        }
+    }
+    assert seen == 2
+}
+
+test "calc in colors and the grid shorthand" {
+    // GitHub label: black text on a light background, white on a dark one
+    assert parse_color("hsl(0deg,0%,calc(max(0,min(calc(1/(.453 - calc(25*.2126/255 + 90*.7152/255 + 200*.0722/255))),1))*100%))", 0) == .Some(0xffffffff)
+    assert parse_color("hsl(0deg,0%,calc(max(0,min(calc(1/(.453 - .9)),1))*100%))", 0) == .Some(0xff000000)
+    assert parse_color("hsl(120,100%,25%,max(0,min(calc((.3 - .96)*100),1)))", 0) == .Some(0x00008000)
+    assert parse_color("rgb(1 2 3 / 50%)", 0) == parse_color("rgba(1,2,3,.5)", 0)
+    assert area_rows("\"a b\"min-content\"c d\"").trim() == "min-content auto"
+}
+
+test "rotation, lh and unset" {
+    let c = Ctx { em: 10.0, rem: 16.0, vw: 1000.0, vh: 500.0 }
+    let p = Style {}
+    let s = Style { size: 10.0 }
+    apply(mut s, "transform", "rotate(90deg) translateY(2px)", c, p)
+    assert s.turn > 1.57 && s.turn < 1.58 && s.move_y.px == 2.0
+    apply(mut s, "line-height", "1.5", c, p)
+    apply(mut s, "margin-top", "calc((1lh - 5px) / 2)", c, p)
+    assert s.margin[0].px == 5.0
+    apply(mut s, "padding", "3px", c, p)
+    apply(mut s, "padding", "unset", c, p)
+    assert s.padding[1].px == 0.0
+    apply(mut s, "flex", "12rem", c, p)
+    assert s.grow == 1.0 && s.basis.px == 192.0
+}
+
+test "transition shorthand" {
+    let s = Style {}
+    transition(mut s, "color .5s, left .3s ease .1s, opacity 200ms cubic-bezier(0, 0, .2, 1)")
+    assert s.fade == 300.0 && s.fade_wait == 100.0 && s.fade_on == 5
+    transition(mut s, ".2s")
+    assert s.fade == 200.0 && s.fade_on == 7
+    transition(mut s, "none")
+    assert s.fade == 0.0
+}
+
+test "styling again from the cache gives the same result as from scratch" {
+    let d = crimson.html.parse("<style></style><body><div class=a style='color:#f00'><p>1</p><p class=b width=5>2</p></div><table cellpadding=7><tr><td>3</td></tr></table><table cellpadding=2><tr><td>4</td></tr></table>")
+    let sh = crimson.css.Sheet {}
+    let imp: Vec<str> = []
+    sh.add_css(".a{--x:10px;font-size:20px}.a p{padding-left:var(--x);margin:1em}.b{color:#0f0}.c{--x:30px}.c .b::before{content:'x'}", crimson.css.Env { width: 1000.0, height: 800.0 }, mut imp)
+    let ua = ua_sheet()
+    let t = style_all(mut d, ua, sh, crimson.css.State {}, 1000.0, 800.0)
+    let div: u64 = 0
+    for i in 0..t.base_nodes { if d.nodes[i].classes.contains("a") { div = i } }
+    unstyle(mut d, t.base_nodes)
+    d.nodes[div].classes.push("c")
+    let q = style_again(mut d, ua, sh, crimson.css.State {}, 1000.0, 800.0, t)
+    unstyle(mut d, q.base_nodes)
+    let w = style_all(mut d, ua, sh, crimson.css.State {}, 1000.0, 800.0)
+    assert q.list.len() == w.list.len()
+    let seen = false
+    for i in 0..w.list.len() {
+        let (a, b) = (q.list[i].clone(), w.list[i].clone())
+        assert a.color == b.color && a.size == b.size && a.display == b.display
+        for e in 0..4 { assert a.padding[e].px == b.padding[e].px && a.margin[e].px == b.margin[e].px }
+        if a.padding[3].px == 30.0 { seen = true }
+    }
+    assert seen
+}
+
+test "mask image and background-size" {
+    let (d, t) = styled("<i id=a></i><i id=b></i><i id=c></i><i id=e></i>", "#a{background-color:#f00;mask-image:url(m.svg);-webkit-mask-size:20px;mask-position:center;mask-repeat:no-repeat} #b{background:#00f url(b.png) no-repeat center/50% auto} #c{background-color:#0f0;mask:url(k.svg) no-repeat center / contain} #e{background-color:#0f0;mask-image:none;background-size:cover}")
+    let at = by_id(d, "a")
+    let a = t.list[at]
+    assert a.bg == 0 && a.ink == 0xffff0000 && a.bg_image == "m.svg" && a.bg_w.px == 20.0 && a.bg_h.auto && a.bg_x.pct == 0.5 && !a.bg_repeat
+    let b = t.list[by_id(d, "b")]
+    assert b.bg == 0xff0000ff && b.ink == 0 && b.bg_w.pct == 0.5 && b.bg_h.auto && b.bg_x.pct == 0.5 && b.bg_y.pct == 0.5
+    let c = t.list[by_id(d, "c")]
+    assert c.bg_image == "k.svg" && c.bg_cover == 2 && c.ink == 0xff00ff00
+    let e = t.list[by_id(d, "e")]
+    assert e.bg == 0xff00ff00 && e.bg_cover == 1 && e.bg_image == ""
+}
+
+priv fn by_id(d: crimson.dom.Doc, id: str) -> u64 {
+    for i in 0..d.nodes.len() { if d.nodes[i].id == id { return i } }
+    0
+}

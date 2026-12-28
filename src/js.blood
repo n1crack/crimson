@@ -1,0 +1,141 @@
+/// The JavaScript engine (QuickJS): each one is a separate process without files or network (native/crimson_box.c). The DOM layer is in native/dom.js.
+namespace crimson.js
+
+pub extern service Engine {
+    fn create(limit: u64) -> u64 = "crimson_js_new";
+    fn drop(h: u64) = "crimson_js_free";
+    fn eval(h: u64, code: [u8], name: [u8], kind: i32, ms: u32) -> i32 = "crimson_js_eval";
+    fn call(h: u64, op: [u8], a: [u8], b: [u8], ms: u32) -> i32 = "crimson_js_call";
+    fn post(h: u64, a: [u8], b: [u8], c: [u8], kind: i32, ms: u32) -> i32 = "crimson_js_post";
+    fn busy(h: u64) -> i32 = "crimson_js_busy";
+    fn wait(h: u64, us: u32) -> i32 = "crimson_js_wait";
+    fn join(h: u64) -> i32 = "crimson_js_join";
+    fn len(h: u64) -> u64 = "crimson_js_len";
+    fn copy(h: u64, mut out: [u8]) = "crimson_js_copy";
+    fn rects(h: u64, v: [f32]) = "crimson_js_rects";
+    fn memory(h: u64) -> u64 = "crimson_js_memory";
+    fn vid_open(@ptr d: [u8], n: u64, again: i32) -> u64 = "crimson_vid_open";
+    fn vid_size(h: u64) -> u64 = "crimson_vid_size";
+    fn vid_step(h: u64, now: f64, @ptr mut out: [u32], n: u64, w: u32, hh: u32) -> i32 = "crimson_vid_step";
+    fn vid_close(h: u64) = "crimson_vid_close";
+    fn gc(h: u64) = "crimson_js_gc";
+    fn boxes() -> u64 = "crimson_js_boxes";
+}
+
+/// Compiles a script ahead of time, independent of any engine; can be called from any thread.
+pub shareable extern service Prep {
+    fn make(code: [u8], name: [u8], kind: i32) = "crimson_js_prep";
+}
+
+/// Script memory limit
+const LIMIT: u64 = 402653184
+
+pub fn open() -> u64 needs { Engine } { Engine.create(LIMIT) }
+
+/// Output of the last call.
+pub fn output(h: u64) -> str needs { Engine } {
+    let v: Vec<u8> = Vec.filled(Engine.len(h), 0)
+    if v.is_empty() { return "" }
+    Engine.copy(h, mut v)
+    std.text.from_utf8(v) catch { _ => "" }
+}
+
+/// kind: 0 script, 1 module, 2 store module source. Error message or "".
+pub fn run(h: u64, code: str, name: str, kind: i32, ms: u32) -> str needs { Engine } {
+    if Engine.eval(h, code, name, kind, ms) == 0 { return "" }
+    output(h)
+}
+
+test "engine: background work, its result and interrupting it" {
+    provide { Engine } {
+        let h = open()
+        assert Engine.post(h, "var a=0;for(var i=0;i<300000;i++)a+=i", "t", "", 0, 4000) == 1
+        // While one job runs a second isn't accepted
+        assert Engine.post(h, "a=1", "t", "", 0, 100) == 0
+        assert Engine.join(h) == 0
+        assert run(h, "if(a!==44999850000)throw 1", "t", 0, 1000) == ""
+        assert Engine.post(h, "missing()", "t", "", 0, 1000) == 1
+        assert Engine.join(h) == 1 && output(h).contains("missing")
+        assert Engine.busy(h) == 0
+        // An engine in an endless loop also closes at once
+        assert Engine.post(h, "for(;;){}", "t", "", 0, 60000) == 1
+        Engine.drop(h)
+    }
+}
+
+test "sandbox: a crashing process doesn't take down the browser, and pages can't see each other" {
+    provide { Engine } {
+        let a = open()
+        let b = open()
+        assert run(a, "globalThis.secret=1", "t", 0, 1000) == "" && run(b, "if(typeof secret!=='undefined')throw 1", "t", 0, 1000) == ""
+        // A script that uses up its memory ends only itself
+        let _ = run(a, "let s=[];for(;;)s.push(new Uint8Array(1e7).fill(1))", "t", 0, 4000)
+        assert run(b, "if(1+1!==2)throw 1", "t", 0, 1000) == ""
+        Engine.drop(a)
+        // Processes are forks of the prepared engine: random numbers must still differ
+        let c = open()
+        assert run(b, "throw Math.random()+'|'+crypto.randomUUID()", "t", 0, 1000) != run(c, "throw Math.random()+'|'+crypto.randomUUID()", "t", 0, 1000)
+        assert run(c, "if(!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(crypto.randomUUID()))throw 1", "t", 0, 1000) == ""
+        Engine.drop(b)
+        Engine.drop(c)
+    }
+}
+
+test "engine: precompiled scripts and modules behave the same" {
+    provide { Engine, Prep } {
+        // The same text is compiled first, then read by two separate engines
+        // Short scripts aren't precompiled: the text is padded with spaces
+        let pad = " "
+        for _i in 0..13 { pad = "$pad$pad" }
+        let code = "var a=/x+/.exec('yxx')[0];let b=function f(){return 1}.toString();function g(){missing()}$pad"
+        Prep.make(code, "https://a.com/a.js", 0)
+        Prep.make("broken($pad", "https://a.com/b.js", 0)
+        for _i in 0..2 {
+            let h = open()
+            assert run(h, code, "https://a.com/a.js", 0, 1000) == ""
+            assert run(h, "if(a!=='xx'||b!=='function f(){return 1}'||typeof g!=='function')throw 1", "t", 0, 1000) == ""
+            assert run(h, "g()", "t", 0, 1000).contains("https://a.com/a.js:1")
+            assert run(h, "broken(", "https://a.com/b.js", 0, 1000).contains("SyntaxError") || output(h).contains("b.js")
+            Engine.drop(h)
+        }
+        let m = "import {q} from 'https://a.com/n.js';globalThis.z=q+import.meta.url$pad"
+        Prep.make(m, "https://a.com/m.js", 1)
+        Prep.make("export let q='n'$pad", "https://a.com/n.js", 1)
+        let h = open()
+        let _ = run(h, "__resolve=(b,n)=>n", "t", 0, 1000)
+        assert run(h, "export let q='n'$pad", "https://a.com/n.js", 2, 0) == ""
+        assert run(h, m, "https://a.com/m.js", 1, 1000) == ""
+        assert run(h, "if(z!=='nhttps://a.com/m.js')throw z", "t", 0, 1000) == ""
+        // Circular import: one comes precompiled, the other from text
+        let c = "import {v} from 'https://a.com/d.js';import {q} from 'https://a.com/n.js';export let u=2;globalThis.y=v()$pad"
+        Prep.make(c, "https://a.com/c.js", 1)
+        assert run(h, "import {u} from 'https://a.com/c.js';export function v(){return typeof u}", "https://a.com/d.js", 2, 0) == ""
+        assert run(h, c, "https://a.com/c.js", 1, 1000) == ""
+        assert run(h, "if(y!=='number')throw y", "t", 0, 1000) == ""
+        Engine.drop(h)
+    }
+}
+
+test "engine: reading one precompiled script leaves the others in place" {
+    provide { Engine, Prep } {
+        let pad = " "
+        for _i in 0..13 { pad = "$pad$pad" }
+        for i in 0..6 { Prep.make("var a$i=$i$pad", "https://a.com/$i.js", 0) }
+        let h = open()
+        for i in [3u32, 0, 5, 1, 4, 2] { assert run(h, "var a$i=$i$pad", "https://a.com/$i.js", 0, 1000) == "" }
+        assert run(h, "if(a0+a1+a2+a3+a4+a5!==15)throw 1", "t", 0, 1000) == ""
+        Engine.drop(h)
+    }
+}
+
+test "engine: expression, error and the limit on endless loops" {
+    provide { Engine } {
+        let h = open()
+        assert output(h) == ""
+        assert run(h, "var a=1+1", "t", 0, 1000) == ""
+        assert run(h, "missing()", "t", 0, 1000).contains("missing")
+        assert run(h, "for(;;){}", "t", 0, 50).contains("time")
+        assert run(h, "if(a!==2)throw 1", "t", 0, 1000) == ""
+        Engine.drop(h)
+    }
+}

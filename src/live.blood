@@ -1,0 +1,632 @@
+/// Scripts on the page: loading order, events, and applying a script's DOM changes to the document.
+namespace crimson.live
+
+/// Number of measurements given to scripts per node (same as native/crimson_js.c)
+pub const STRIDE: u64 = 24
+const RS: str = "\x1e"
+const US: str = "\x1f"
+
+/// state: 0 waiting, 1 ready, 2 done. mode: 0 in order, 1 defer, 2 async, 3 part of another module.
+pub struct Script { node: u32, url: str = "", text: str = "", state: u8 = 0, mode: u8 = 0, module: bool = false, failed: bool = false }
+
+pub struct Live {
+    on: bool = false
+    js: u64 = 0
+    scripts: Vec<Script> = []
+    /// 0 not started, 1 scripts in order, 2 deferred ones, 3 the rest, 4 loaded
+    phase: u8 = 0
+    /// When the script asked to be woken (ns); 0 never
+    wake: u64 = 0
+    /// The script reads layout measurements
+    rects: bool = false
+    /// The new layout hasn't been reported to the script
+    fresh: bool = false
+    nets: u32 = 0
+    scroll: f32 = 0.0
+    vw: f32 = 0.0
+    vh: f32 = 0.0
+    boxes: Vec<f32> = []
+    css_of: Map<u32, u64> = Map.new()
+    /// localStorage + sessionStorage (JSON)
+    store: str = ""
+    store_new: bool = false
+    /// Total running time of scripts (ns)
+    spent: u64 = 0
+    /// The focus last reported to the script, and whether the field changed since
+    focus: u32 = 0xffffffff
+    typed: bool = false
+    /// Expression typed in the console
+    ask: str = ""
+    ready_at: u64 = 0
+    /// When the load event was sent
+    load_at: u64 = 0
+    since: u64 = 0
+    /// Scripts on a separate thread (with a window): scrolling and painting don't wait
+    split: bool = false
+    /// Name of the job running in the background ("" none) and its start; for a script, its index
+    job: str = ""
+    job_at: u64 = 0
+    job_run: u64 = 0
+    /// Events whose answer isn't awaited, in order
+    queue: Vec<Note> = []
+    /// There is a listener that can stop the wheel
+    wheel: bool = false
+    /// Tracker scripts aren't loaded
+    guard: bool = false
+}
+
+/// The next event
+pub struct Note { op: str, a: str, b: str = "" }
+
+/// What the script asks of the window
+pub enum Act { Go { url: str, how: u8 }, Url { url: str, replace: bool }, Step { back: bool }, Scroll { y: f32 }, Roll { node: u32, y: f32 }, Focus { node: u32 }, Submit { form: u32 }, Open { url: str }, Click { node: u32 }, Clip { text: str }, Jump { id: str } }
+
+priv fn runnable(kind: str) -> bool {
+    let k = crimson.text.lower(kind)
+    let t = k[..(k.find(";") catch { _ => k.len() })].trim()
+    match t { "" | "module" | "text/javascript" | "application/javascript" | "application/x-javascript" | "text/ecmascript" | "application/ecmascript" => true, _ => false }
+}
+
+/// Only well-known script servers that track visitors and measure ads
+const TRACKERS: [str; 16] = ["googletagmanager.com", "google-analytics.com", "googleadservices.com", "doubleclick.net", "googlesyndication.com", "connect.facebook.net", "bzrcdn.openai.com", "analytics.tiktok.com", "bat.bing.com", "clarity.ms", "hotjar.com", "mc.yandex.ru", "criteo.com", "criteo.net", "snap.licdn.com", "sc-static.net"]
+
+priv fn tracker(url: str) -> bool {
+    let i = url.find("://") catch { _ => return false }
+    let rest = url[i + 3..]
+    let host = crimson.text.lower(rest[..(rest.find("/") catch { _ => rest.len() })])
+    for t in TRACKERS { if host == t || host.ends_with(".$t") { return true } }
+    false
+}
+
+test "tracker addresses" {
+    assert tracker("https://www.googletagmanager.com/gtm.js?id=1") && tracker("https://connect.facebook.net/tr_TR/fbevents.js")
+    assert !tracker("https://notclarity.ms/a.js") && !tracker("https://site.com/?u=https://hotjar.com/x") && !tracker("data:text/javascript,1")
+}
+
+priv fn want(mut p: crimson.page.Page, move s: Script, mut jobs: Vec<crimson.net.Job>) {
+    let ok = s.url.starts_with("http") || s.url.starts_with("data:") || (s.url.starts_with("file:") && p.url.starts_with("file:"))
+    if p.live.guard && tracker(s.url) { ok = false }
+    if ok && p.live.scripts.len() < 400 { jobs.push(crimson.net.Job { gen: p.gen, what: .Js, key: p.live.scripts.len().to_u32(), url: s.url.clone(), module: s.module }) } else {
+        s.state = 1
+        s.failed = true
+    }
+    p.live.scripts.push(move s)
+}
+
+/// Lists the scripts of the document in order and has the external ones requested.
+pub fn collect(mut p: crimson.page.Page, mut d: crimson.dom.Doc, mut jobs: Vec<crimson.net.Job>) {
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].tag != "script" { continue }
+        let n = i.to_u32()
+        if !runnable(d.attr_or(n, "type", "")) || d.has(n, "nomodule") { continue }
+        let module = crimson.text.lower(d.attr_or(n, "type", "")).trim() == "module"
+        if d.attr(n, "src") is .Some(src) {
+            let mode: u8 = if d.has(n, "async") { 2 } else if d.has(n, "defer") || module { 1 } else { 0 }
+            want(mut p, Script { node: n, url: crimson.net.resolve(d.base, src), mode, module }, mut jobs)
+        } else {
+            let text = d.text_of(n)
+            if text.trim().is_empty() { continue }
+            if module { imports(mut p, text, d.base, mut jobs) }
+            p.live.scripts.push(Script { node: n, text, state: 1, mode: if module { 1 } else { 0 }, module })
+        }
+    }
+    p.live.on = !p.live.scripts.is_empty()
+    d.live = p.live.on
+}
+
+/// The static import addresses of a module are downloaded ahead: the engine can't wait while loading.
+priv fn imports(mut p: crimson.page.Page, s: str, base: str, mut jobs: Vec<crimson.net.Job>) {
+    for word in ["from", "import"] {
+        let i: u64 = 0
+        loop {
+            let a = std.text.find_from(s, word, i) catch { _ => { break } }
+            i = a + word.len()
+            let k = i
+            while k < s.len() && (s.byte(k) == ' ' || s.byte(k) == '(' || s.byte(k) == '\n') { k += 1 }
+            if k >= s.len() || (s.byte(k) != '"' && s.byte(k) != '\'') { continue }
+            let z = std.text.find_from(s, s[k..k + 1], k + 1) catch { _ => { break } }
+            let name = s[k + 1..z]
+            i = z + 1
+            if name.len() > 500 || !(name.starts_with(".") || name.starts_with("/") || name.starts_with("http")) { continue }
+            let url = crimson.net.resolve(base, name)
+            let known = false
+            for q in p.live.scripts { if q.module && q.url == url { known = true } }
+            if !known && !url.is_empty() { want(mut p, Script { node: crimson.dom.NONE, url, mode: 3, module: true }, mut jobs) }
+        }
+    }
+}
+
+/// Puts a downloaded script in its place.
+priv fn script_text(r: crimson.net.Reply) -> str {
+    crimson.text.decode(r.body, if crimson.text.lower(r.kind).contains("charset") { r.kind.clone() } else { "text/javascript; charset=utf-8" })
+}
+
+/// Precompiles the script on the downloading thread; when its turn comes the engine only reads it.
+pub fn prepare(r: crimson.net.Reply, module: bool) needs { crimson.js.Prep } {
+    if r.what != .Js || !r.error.is_empty() || r.body.is_empty() { return }
+    crimson.js.Prep.make(script_text(r), r.asked, if module { 1 } else { 0 })
+}
+
+pub fn arrived(mut p: crimson.page.Page, r: crimson.net.Reply, mut jobs: Vec<crimson.net.Job>) {
+    let k = r.key.to_u64()
+    if k >= p.live.scripts.len() { return }
+    p.live.scripts[k].state = 1
+    p.live.scripts[k].failed = !r.error.is_empty()
+    if !r.error.is_empty() {
+        log(mut p, 2, "Could not load the script: ${r.asked} (${r.error})")
+        return
+    }
+    let text = script_text(r)
+    if p.live.scripts[k].module { imports(mut p, text, r.url, mut jobs) }
+    p.live.scripts[k].text = move text
+}
+
+pub fn log(mut p: crimson.page.Page, level: u8, text: str) {
+    let n = p.console.len()
+    if n > 0 && p.console[n - 1].text == text && p.console[n - 1].level == level {
+        p.console[n - 1].times += 1
+        return
+    }
+    if n >= 1000 { let _ = p.console.remove(0) catch { _ => return } }
+    p.console.push(crimson.debug.Line { level, text: text.clone() })
+}
+
+priv fn clean(s: str) -> str { if s.contains(RS) || s.contains(US) { s.replace(RS, " ").replace(US, " ") } else { "$s" } }
+
+/// The text of the document handed to the script side.
+priv fn pack(d: crimson.dom.Doc, count: u64) -> str {
+    let out = std.text.with_capacity(count * 48)
+    for i in 0..count {
+        if i > 0 { out.push(RS) }
+        let parent = d.nodes[i].parent
+        if parent == crimson.dom.NONE { out.push("-1") } else { std.text.push_u64(mut out, parent.to_u64()) }
+        out.push(US)
+        if d.nodes[i].tag.is_empty() {
+            out.push(US)
+            out.push(clean(d.nodes[i].text))
+            continue
+        }
+        out.push(d.nodes[i].tag)
+        for a in d.nodes[i].attrs {
+            out.push(US)
+            out.push(clean(a.name))
+            out.push(US)
+            out.push(clean(a.value))
+        }
+    }
+    out
+}
+
+/// Collects every node's box and the style values scripts can read from the layout.
+pub fn measure(mut p: crimson.page.Page) {
+    let n = p.input.styles.base_nodes
+    let v: Vec<f32> = Vec.filled(n * STRIDE, 0.0)
+    let seen: Vec<bool> = Vec.filled(n, false)
+    for i in 0..p.out.items.len() {
+        let q = p.out.items[i]
+        let k = q.node.to_u64()
+        if k >= n || q.kind == .Shadow { continue }
+        if q.kind == .Hit {
+            put(mut v, mut seen, k, q.x, q.y, q.w, q.h, q.fixed)
+            continue
+        }
+        // An inline element's box is the union of its content
+        let c = q.node
+        while c != crimson.dom.NONE && c.to_u64() < n {
+            let tag = p.input.doc.nodes[c.to_u64()].tag
+            if !tag.is_empty() && p.input.styles.list[c.to_u64()].display != .Inline && p.input.styles.list[c.to_u64()].display != .Contents { break }
+            if !tag.is_empty() { put(mut v, mut seen, c.to_u64(), q.x, q.y, q.w, q.h, q.fixed) }
+            c = p.input.doc.nodes[c.to_u64()].parent
+        }
+    }
+    // Boxes that are visible and open to the pointer remain: a click goes to the topmost one
+    if !p.input.probes {
+        let list = p.input.styles.list.view_of()
+        p.out.items.retain { q => !q.probe || !(list[q.node.to_u64()].hidden || list[q.node.to_u64()].nohit) }
+    }
+    for i in 0..n {
+        if p.input.doc.nodes[i].tag.is_empty() { continue }
+        let s = p.input.styles.list[i]
+        let b = i * STRIDE
+        v[b + 4] = match s.display { .None => 0.0, .Block => 1.0, .Inline => 2.0, .InlineBlock => 3.0, .Flex => 4.0, .InlineFlex => 5.0, .Grid => 6.0, .Table => 8.0, .Row => 9.0, .Cell => 10.0, .ListItem => 11.0, .RowGroup => 12.0, .Contents => 13.0 }
+        v[b + 5] = s.size
+        v[b + 6] = match s.pos { .Static => 0.0, .Relative => 1.0, .Absolute => 2.0, .Fixed => 3.0 }
+        v[b + 7] = s.opacity
+        let w = v[b + 2]
+        for k in 0..4 {
+            v[b + 8 + k] = if s.margin[k].auto { 0.0 } else { s.margin[k].px + s.margin[k].pct * w }
+            v[b + 12 + k] = s.padding[k].px + s.padding[k].pct * w
+            v[b + 16 + k] = s.border(k)
+        }
+        v[b + 20] = s.z.to_f32()
+        v[b + 21] = if s.clip { 1.0 } else { 0.0 }
+        v[b + 23] = if s.lh > 0.0 { s.lh } else { (0.0 - s.lh) * s.size }
+    }
+    p.live.boxes = move v
+    p.live.fresh = true
+}
+
+priv fn put(mut v: Vec<f32>, mut seen: Vec<bool>, k: u64, x: f32, y: f32, w: f32, h: f32, fixed: bool) {
+    let b = k * STRIDE
+    if !seen[k] {
+        seen[k] = true
+        v[b] = x
+        v[b + 1] = y
+        v[b + 2] = w
+        v[b + 3] = h
+        v[b + 22] = if fixed { 1.0 } else { 0.0 }
+        return
+    }
+    let x1 = std.num.max(v[b] + v[b + 2], x + w)
+    let y1 = std.num.max(v[b + 1] + v[b + 3], y + h)
+    v[b] = std.num.min(v[b], x)
+    v[b + 1] = std.num.min(v[b + 1], y)
+    v[b + 2] = x1 - v[b]
+    v[b + 3] = y1 - v[b + 1]
+}
+
+/// Result of a call
+@derive(Copy)
+pub struct Done { prevented: bool = false, changed: bool = false }
+
+/// Gives an event to the script side and applies the changes.
+pub fn turn(mut p: crimson.page.Page, op: str, a: str, b: str, ms: u32, mut jobs: Vec<crimson.net.Job>, mut acts: Vec<Act>) -> Done needs { crimson.js.Engine, std.sys.Clock } {
+    if p.live.js == 0 { return Done {} }
+    let before = finish(mut p, mut jobs, mut acts)
+    let t = std.sys.Clock.now()
+    p.live.since = t
+    let bad = crimson.js.Engine.call(p.live.js, op, a, b, ms) != 0
+    let s = crimson.js.output(p.live.js)
+    let r = Done {}
+    if bad { log(mut p, 2, s) } else { r = apply(mut p, s, mut jobs, mut acts) }
+    let took = std.sys.Clock.now() - t
+    p.live.spent += took
+    if took > 300_000_000 { log(mut p, 1, "Long task: ${took / 1000000} ms, $op") }
+    r.changed = r.changed || before
+    r
+}
+
+/// A job whose answer isn't needed at once: starts on a separate thread, `step` takes the result. True if something changed.
+priv fn post(mut p: crimson.page.Page, op: str, a: str, b: str, ms: u32, mut jobs: Vec<crimson.net.Job>, mut acts: Vec<Act>) -> bool needs { crimson.js.Engine, std.sys.Clock } {
+    if p.live.split && p.live.job.is_empty() && crimson.js.Engine.post(p.live.js, op, a, b, -1, ms) == 1 {
+        p.live.job = op.clone()
+        p.live.job_at = std.sys.Clock.now()
+        // Short jobs finish in the same turn; long ones continue in the background
+        if crimson.js.Engine.wait(p.live.js, 3000) == 1 { return false }
+        return finish(mut p, mut jobs, mut acts)
+    }
+    turn(mut p, op, a, b, ms, mut jobs, mut acts).changed
+}
+
+/// Is a job running in the background?
+pub fn busy(p: crimson.page.Page) -> bool needs { crimson.js.Engine } { !p.live.job.is_empty() && crimson.js.Engine.busy(p.live.js) == 1 }
+
+/// Finishes the background job (waiting if necessary); true if the document changed.
+priv fn finish(mut p: crimson.page.Page, mut jobs: Vec<crimson.net.Job>, mut acts: Vec<Act>) -> bool needs { crimson.js.Engine, std.sys.Clock } {
+    if p.live.job.is_empty() { return false }
+    let bad = crimson.js.Engine.join(p.live.js) != 0
+    let s = crimson.js.output(p.live.js)
+    let op = std.mem.replace(mut p.live.job, "")
+    let took = std.sys.Clock.now() - p.live.job_at
+    p.live.since = p.live.job_at
+    if op == "script" { return ran(mut p, p.live.job_run, if bad { s } else { "" }, took, mut jobs, mut acts) }
+    p.live.spent += took
+    if took > 300_000_000 { log(mut p, 1, "Long task: ${took / 1000000} ms, $op") }
+    if bad {
+        log(mut p, 2, s)
+        return false
+    }
+    apply(mut p, s, mut jobs, mut acts).changed
+}
+
+priv fn number(s: str) -> i64 { std.num.parse_i64(s) catch { _ => -1 } }
+
+/// Is it a valid real node?
+priv fn node(p: crimson.page.Page, s: str) -> Option<u32> {
+    let v = number(s)
+    if v < 0 || v.to_u64() >= p.input.doc.nodes.len() { return .None }
+    .Some(v.to_u32())
+}
+
+/// Removes pseudo nodes: the numbers the script will give stay the same as the document's.
+priv fn bare(mut p: crimson.page.Page) {
+    let n = p.input.styles.base_nodes
+    if n == 0 || p.input.doc.nodes.len() <= n { return }
+    for i in 0..p.out.items.len() {
+        let k = p.out.items[i].node.to_u64()
+        if k >= n && k < p.input.doc.nodes.len() {
+            let up = p.input.doc.nodes[k].parent
+            while up != crimson.dom.NONE && up.to_u64() >= n { up = p.input.doc.nodes[up.to_u64()].parent }
+            p.out.items[i].node = if up == crimson.dom.NONE { 0 } else { up }
+        }
+    }
+    crimson.style.unstyle(mut p.input.doc, n)
+    p.input.styles.list.truncate(n)
+}
+
+priv fn add(mut p: crimson.page.Page, id: str, move n: crimson.dom.Node) -> bool {
+    if number(id) != p.input.doc.nodes.len().to_i64() { return false }
+    p.input.doc.nodes.push(move n)
+    p.input.styles.list.push(crimson.style.Style { display: .None })
+    p.input.styles.base_nodes = p.input.doc.nodes.len()
+    true
+}
+
+priv fn apply(mut p: crimson.page.Page, s: str, mut jobs: Vec<crimson.net.Job>, mut acts: Vec<Act>) -> Done {
+    let done = Done {}
+    for rec in s.split(RS) {
+        let f = rec.split(US)
+        match f[0] {
+            "Q" => {
+                let ms = if f.len() > 1 { number(f[1]) } else { -1 }
+                p.live.wake = if ms < 0 { 0 } else { p.live.since + ms.to_u64() * 1_000_000 + 1 }
+            }
+            "P" => { done.prevented = true }
+            "R" => {
+                if !p.live.rects { p.live.fresh = true }
+                p.live.rects = true
+            }
+            "C" => if f.len() > 2 { log(mut p, std.num.max(number(f[1]), 0).to_u8(), std.text.join(f.slice(2, f.len()), " ")) },
+            "M" => {}
+            "WH" => { p.live.wheel = true }
+            "D" => if f.len() > 1 {
+                p.live.store = "${f[1]}"
+                p.live.store_new = true
+            },
+            "E" | "T" | "A" | "K" | "V" | "L" => if f.len() > 1 {
+                bare(mut p)
+                if edit(mut p, f, mut jobs) { done.changed = true }
+            },
+            "Y" => if f.len() > 1 { p.input.doc.title = std.text.join(crimson.text.words(f[1]), " ") },
+            "J" => if f.len() > 3 { if node(p, f[1]) is .Some(n) { want(mut p, Script { node: n, url: "${f[2]}", mode: 2, module: f[3] == "1" }, mut jobs) } },
+            "J1" => if f.len() > 2 { if node(p, f[1]) is .Some(n) {
+                let base = p.input.doc.base.clone()
+                imports(mut p, f[2], base, mut jobs)
+                p.live.scripts.push(Script { node: n, text: "${f[2]}", state: 1, mode: 2, module: true })
+            } },
+            "F" => if f.len() > 7 {
+                p.live.nets += 1
+                jobs.push(crimson.net.Job { gen: p.gen, what: .Xhr, key: std.num.max(number(f[1]), 0).to_u32(), url: "${f[3]}", method: "${f[2]}", headers: "${f[4]}", body: "${f[5]}", post: f[6] == "1", cred: f[7] == "1", origin: crimson.net.origin_of(p.url) })
+            },
+            "G" => if f.len() > 2 { acts.push(.Go { url: "${f[1]}", how: std.num.max(number(f[2]), 0).to_u8() }) },
+            "H" => if f.len() > 2 { acts.push(.Url { url: "${f[1]}", replace: f[2] == "1" }) },
+            "B" => if f.len() > 1 { acts.push(.Step { back: f[1] == "-1" }) },
+            "S" => if f.len() > 1 { acts.push(.Scroll { y: (std.num.parse_f64(f[1]) catch { _ => 0.0 }).to_f32() }) },
+            "SY" => if f.len() > 2 { if node(p, f[1]) is .Some(n) { acts.push(.Roll { node: n, y: (std.num.parse_f64(f[2]) catch { _ => 0.0 }).to_f32() }) } },
+            "O" => if f.len() > 1 { acts.push(.Focus { node: node(p, f[1]) ?? crimson.dom.NONE }) },
+            "U" => if f.len() > 1 { if node(p, f[1]) is .Some(n) { acts.push(.Submit { form: n }) } },
+            "K1" => if f.len() > 1 { if node(p, f[1]) is .Some(n) { acts.push(.Click { node: n }) } },
+            "W" => if f.len() > 1 { acts.push(.Open { url: "${f[1]}" }) },
+            "CB" => if f.len() > 1 { acts.push(.Clip { text: "${f[1]}" }) },
+            "Z" => if f.len() > 1 { acts.push(.Jump { id: "${f[1]}" }) },
+            _ => {}
+        }
+    }
+    done
+}
+
+/// A single change to the document.
+priv fn edit(mut p: crimson.page.Page, f: Vec<str>, mut jobs: Vec<crimson.net.Job>) -> bool {
+    if f[0] == "E" { return add(mut p, f[1], crimson.dom.Node { tag: crimson.text.lower(if f.len() > 2 { f[2] } else { "div" }) }) }
+    if f[0] == "T" {
+        let text = if f.len() > 2 { "${f[2]}" } else { "" }
+        for ch in text.chars() {
+            let c: u32 = ch
+            if c >= 0x80 { let _ = p.letters.insert(c) }
+        }
+        if node(p, f[1]) is .Some(n) { p.input.doc.nodes[n.to_u64()].text = text } else { return add(mut p, f[1], crimson.dom.Node { text }) }
+        return true
+    }
+    let .Some(n) = node(p, f[1]) else { return false }
+    let k = n.to_u64()
+    match f[0] {
+        "A" => {
+            let v: Vec<crimson.dom.Attr> = []
+            let i: u64 = 2
+            while i + 1 < f.len() {
+                v.push(crimson.dom.Attr { name: "${f[i]}", value: "${f[i + 1]}" })
+                i += 2
+            }
+            p.input.doc.nodes[k].attrs = move v
+            p.input.doc.nodes[k].id = p.input.doc.attr_or(n, "id", "")
+            p.input.doc.nodes[k].classes = crimson.text.words(p.input.doc.attr_or(n, "class", ""))
+        }
+        "K" => {
+            let kids: Vec<u32> = []
+            if f.len() > 2 && !f[2].is_empty() { for x in f[2].split(",") { if node(p, x) is .Some(c) { if c != n { kids.push(c) } } } }
+            for i in 0..p.input.doc.nodes[k].kids.len() {
+                let c = p.input.doc.nodes[k].kids[i].to_u64()
+                if p.input.doc.nodes[c].parent == n { p.input.doc.nodes[c].parent = crimson.dom.NONE }
+            }
+            for c in kids { p.input.doc.nodes[c.to_u64()].parent = n }
+            p.input.doc.nodes[k].kids = move kids
+        }
+        "V" => {
+            let text = if f.len() > 2 { "${f[2]}" } else { "" }
+            if p.live.css_of.get_cloned(n) is .Some(i) {
+                if p.css[i] == text { return false }
+                p.css[i] = text
+                p.css_ver += 1
+            } else {
+                if text.is_empty() { return false }
+                p.live.css_of.insert(n, p.css.len())
+                p.add_css(move text)
+            }
+        }
+        _ => {
+            if f.len() < 4 { return false }
+            let m = crimson.text.lower(f[3])
+            if m.contains("print") || m.contains("dark") || p.css_urls.contains(f[2]) { return false }
+            p.want_css(f[2], mut jobs)
+        }
+    }
+    true
+}
+
+/// Runs the one script whose turn it is or sends the page's events; true if it did something.
+pub fn step(mut p: crimson.page.Page, mut jobs: Vec<crimson.net.Job>, mut acts: Vec<Act>, mut changed: bool) -> bool needs { crimson.js.Engine, std.sys.Clock } {
+    if !p.live.on || !p.ready { return false }
+    let now = std.sys.Clock.now()
+    if !p.live.job.is_empty() {
+        if busy(p) { return false }
+        if finish(mut p, mut jobs, mut acts) { changed = true }
+        // Paint the changed page first
+        if changed { return false }
+    }
+    p.live.since = now
+    if p.live.js == 0 {
+        p.live.js = crimson.js.open()
+        if p.live.js == 0 {
+            p.live.on = false
+            return false
+        }
+        p.live.phase = 1
+        p.live.scroll = p.scroll
+        p.live.vw = p.input.vw
+        p.live.vh = p.input.vh
+        let head = std.text.join([p.url.clone(), "${p.input.vw}", "${p.input.vh}", if p.input.quirks { "1" } else { "0" }, "", p.live.store.clone()], US)
+        let body = pack(p.input.doc, p.input.styles.base_nodes)
+        let _ = turn(mut p, "init", body, head, 4000, mut jobs, mut acts)
+        // The script texts are in the engine now
+        for i in 0..p.input.doc.nodes.len() { if p.input.doc.nodes[i].tag == "script" { for k in p.input.doc.nodes[i].kids { p.input.doc.nodes[k.to_u64()].text = "" } } }
+        send_boxes(mut p)
+    }
+    if p.live.fresh && (p.live.rects || p.live.phase < 4) {
+        send_boxes(mut p)
+        let n = p.live.boxes.len() / STRIDE
+        if p.live.rects {
+            if post(mut p, "layout", "$n", "", 1000, mut jobs, mut acts) { changed = true }
+            if !p.live.job.is_empty() { return false }
+        }
+    }
+    if p.live.vw != p.input.vw || p.live.vh != p.input.vh {
+        p.live.vw = p.input.vw
+        p.live.vh = p.input.vh
+        let size = "${p.input.vw}$US${p.input.vh}"
+        if turn(mut p, "size", size, "", 1000, mut jobs, mut acts).changed { changed = true }
+    }
+    if !p.live.queue.is_empty() {
+        let .Some(q) = p.live.queue.try_remove(0) else { return false }
+        if post(mut p, q.op, q.a, q.b, 2000, mut jobs, mut acts) { changed = true }
+        return true
+    }
+    let due = p.live.wake != 0 && now >= p.live.wake
+    if due && p.live.split {
+        p.live.wake = 0
+        // So that timers also get a turn while scrolling, the position isn't reported in the same turn
+        if post(mut p, "tick", "", "", 2000, mut jobs, mut acts) { changed = true }
+        return true
+    }
+    if p.live.scroll != p.scroll {
+        p.live.scroll = p.scroll
+        let y = "${p.scroll}"
+        if post(mut p, "scroll", y, "", 1000, mut jobs, mut acts) { changed = true }
+        if !p.live.job.is_empty() { return false }
+    }
+    if p.live.wake != 0 && now >= p.live.wake {
+        p.live.wake = 0
+        if turn(mut p, "tick", "", "", 2000, mut jobs, mut acts).changed { changed = true }
+    }
+    if !p.live.ask.is_empty() {
+        let s = std.mem.replace(mut p.live.ask, "")
+        log(mut p, 3, s)
+        if turn(mut p, "eval", s, "", 4000, mut jobs, mut acts).changed { changed = true }
+        return true
+    }
+    if p.live.phase >= 4 && !waiting(p) { return false }
+    let next = pick(p)
+    if next is .Some(i) {
+        if run(mut p, i, mut jobs, mut acts) { changed = true }
+        return true
+    }
+    match p.live.phase {
+        1 => { if !left(p, 0) { p.live.phase = 2 } else { return false } }
+        2 => {
+            if left(p, 1) { return false }
+            p.live.phase = 3
+            p.live.ready_at = now
+            if post(mut p, "ready", "", "", 4000, mut jobs, mut acts) { changed = true }
+        }
+        3 => {
+            if left(p, 2) && now < p.live.ready_at + 15_000_000_000 { return false }
+            if (p.left_css > 0 || p.left_pics > 0) && now < p.live.ready_at + 6_000_000_000 { return false }
+            p.live.phase = 4
+            p.live.load_at = now
+            if post(mut p, "load", "", "", 4000, mut jobs, mut acts) { changed = true }
+        }
+        _ => return false,
+    }
+    true
+}
+
+pub fn send_boxes(mut p: crimson.page.Page) needs { crimson.js.Engine } {
+    p.live.fresh = false
+    if p.live.js != 0 && !p.live.boxes.is_empty() { crimson.js.Engine.rects(p.live.js, p.live.boxes) }
+}
+
+priv fn waiting(p: crimson.page.Page) -> bool {
+    for i in 0..p.live.scripts.len() { if p.live.scripts[i].state == 1 { return true } }
+    false
+}
+
+/// Is there an unfinished script of this kind?
+priv fn left(p: crimson.page.Page, mode: u8) -> bool {
+    for i in 0..p.live.scripts.len() { if p.live.scripts[i].mode == mode && p.live.scripts[i].state != 2 { return true } }
+    false
+}
+
+/// The script that can run: module parts first, then ready async ones, then the next in order.
+priv fn pick(p: crimson.page.Page) -> Option<u64> {
+    let parts = false
+    for i in 0..p.live.scripts.len() {
+        if p.live.scripts[i].mode != 3 || p.live.scripts[i].state == 2 { continue }
+        if p.live.scripts[i].state == 1 { return .Some(i) }
+        parts = true
+    }
+    let turn_ = if p.live.phase == 1 { 0 } else if p.live.phase == 2 { 1 } else { 9 }
+    let blocked = false
+    for i in 0..p.live.scripts.len() {
+        let mode = p.live.scripts[i].mode.to_i64()
+        if mode == 3 || p.live.scripts[i].state == 2 { continue }
+        let ready = p.live.scripts[i].state == 1 && !(p.live.scripts[i].module && parts)
+        if mode == 2 {
+            if ready { return .Some(i) }
+        } else if mode == turn_ && !blocked {
+            if ready { return .Some(i) }
+            blocked = true
+        }
+    }
+    .None
+}
+
+priv fn run(mut p: crimson.page.Page, i: u64, mut jobs: Vec<crimson.net.Job>, mut acts: Vec<Act>) -> bool needs { crimson.js.Engine, std.sys.Clock } {
+    p.live.scripts[i].state = 2
+    let text = std.mem.replace(mut p.live.scripts[i].text, "")
+    let n = p.live.scripts[i].node
+    let url = if p.live.scripts[i].url.is_empty() { p.url.clone() } else { p.live.scripts[i].url.clone() }
+    let module = p.live.scripts[i].module
+    if p.live.scripts[i].mode == 3 {
+        if !p.live.scripts[i].failed { let _ = crimson.js.run(p.live.js, text, url, 2, 0) }
+        return false
+    }
+    if p.live.scripts[i].failed { return turn(mut p, "fail", "$n", "", 1000, mut jobs, mut acts).changed }
+    let a = turn(mut p, "begin", "$n", "", 500, mut jobs, mut acts).changed
+    let t = std.sys.Clock.now()
+    let kind: i32 = if module { 1 } else { 0 }
+    if p.live.split && crimson.js.Engine.post(p.live.js, text, url, "", kind, 8000) == 1 {
+        p.live.job = "script"
+        p.live.job_at = t
+        p.live.job_run = i
+        return a
+    }
+    let e = crimson.js.run(p.live.js, text, url, kind, 8000)
+    ran(mut p, i, e, std.sys.Clock.now() - t, mut jobs, mut acts) || a
+}
+
+/// After a script has run: time, error, load event.
+priv fn ran(mut p: crimson.page.Page, i: u64, e: str, took: u64, mut jobs: Vec<crimson.net.Job>, mut acts: Vec<Act>) -> bool needs { crimson.js.Engine, std.sys.Clock } {
+    let url = if p.live.scripts[i].url.is_empty() { p.url.clone() } else { p.live.scripts[i].url.clone() }
+    p.live.spent += took
+    if took > 300_000_000 { log(mut p, 1, "Long script: ${took / 1000000} ms, $url") }
+    turn(mut p, "end", "", e, 2000, mut jobs, mut acts).changed
+}

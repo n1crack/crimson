@@ -1,0 +1,182 @@
+/// Text helpers: ASCII lower case, white space, decoding character sets.
+namespace crimson.text
+
+pub fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+pub fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+pub fn lower_byte(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// ASCII lower case (for HTML/CSS names; not applied to human text).
+pub fn lower(s: str) -> str from {} {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() { out.push(lower_byte(s.byte(i))) }
+    out.into_str() catch { _ => "" }
+}
+
+pub fn eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if lower_byte(a.byte(i)) != lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+/// Is `needle` at position `at` in `s` (ASCII case-insensitive).
+pub fn at_ci(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() { return false }
+    for i in 0..needle.len() {
+        if lower_byte(s.byte(at + i)) != lower_byte(needle.byte(i)) { return false }
+    }
+    true
+}
+
+/// Upper case conversion that also knows the Turkish rules (for text-transform).
+pub fn upper_char(c: u32, turkish: bool) -> u32 {
+    if c >= 'a' && c <= 'z' {
+        if turkish && c == 'i' { return 0x130 }
+        return c - 32
+    }
+    if c == 0x131 { return 'I' }
+    if c >= 0xe0 && c <= 0xfe && c != 0xf7 { return c - 32 }
+    if c >= 0x100 && c <= 0x17f && c != 0x130 && c != 0x138 && c != 0x149 {
+        let odd = c % 2 == 1
+        if (c >= 0x139 && c <= 0x148) || c >= 0x179 {
+            return if !odd && c < 0x17f { c - 1 } else { c }
+        }
+        return if odd && c != 0x178 && c != 0x17f { c - 1 } else { c }
+    }
+    if c >= 0x3b1 && c <= 0x3c9 && c != 0x3c2 { return c - 32 }
+    if c >= 0x430 && c <= 0x44f { return c - 32 }
+    if c >= 0x450 && c <= 0x45f { return c - 80 }
+    c
+}
+
+pub fn lower_char(c: u32, turkish: bool) -> u32 {
+    if c >= 'A' && c <= 'Z' {
+        if turkish && c == 'I' { return 0x131 }
+        return c + 32
+    }
+    if c == 0x130 { return 'i' }
+    if c >= 0xc0 && c <= 0xde && c != 0xd7 { return c + 32 }
+    if (c >= 0x100 && c <= 0x137) || (c >= 0x14a && c <= 0x177) {
+        return if c % 2 == 0 { c + 1 } else { c }
+    }
+    if c >= 0x391 && c <= 0x3a9 { return c + 32 }
+    if c >= 0x410 && c <= 0x42f { return c + 32 }
+    c
+}
+
+/// Parts separated by white space.
+pub fn words(s: str) -> Vec<str> from {} {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        while i < n && is_space(s.byte(i)) { i += 1 }
+        let a = i
+        while i < n && !is_space(s.byte(i)) { i += 1 }
+        if i > a { out.push(s[a..i].clone()) }
+    }
+    out
+}
+
+/// Reads the leading number: (value, bytes read).
+pub fn number(s: str, from: u64) -> (f64, u64) {
+    let n = s.len()
+    let i = from
+    let neg = false
+    if i < n && (s.byte(i) == '-' || s.byte(i) == '+') {
+        neg = s.byte(i) == '-'
+        i += 1
+    }
+    let v: f64 = 0.0
+    let digits: u64 = 0
+    while i < n && is_digit(s.byte(i)) {
+        v = v * 10.0 + (s.byte(i) - '0').to_f64()
+        i += 1
+        digits += 1
+    }
+    if i + 1 < n && s.byte(i) == '.' && is_digit(s.byte(i + 1)) {
+        i += 1
+        let scale: f64 = 0.1
+        while i < n && is_digit(s.byte(i)) {
+            v += (s.byte(i) - '0').to_f64() * scale
+            scale *= 0.1
+            i += 1
+            digits += 1
+        }
+    }
+    if digits == 0 { return (0.0, 0) }
+    // The 1e3 form; must not be confused with "1em"
+    if i + 1 < n && (s.byte(i) == 'e' || s.byte(i) == 'E') && is_digit(s.byte(i + 1)) {
+        i += 1
+        let e: u64 = 0
+        while i < n && is_digit(s.byte(i)) {
+            if e < 40 { e = e * 10 + (s.byte(i) - '0').to_u64() }
+            i += 1
+        }
+        for _k in 0..std.num.min(e, 40) { v *= 10.0 }
+    }
+    (if neg { 0.0 - v } else { v }, i - from)
+}
+
+pub fn parse_u32(s: str, fallback: u32) -> u32 {
+    let t = s.trim()
+    let (v, used) = number(t, 0)
+    if used == 0 || v < 0.0 || v > 4.0e9 { fallback } else { v.to_u32() }
+}
+
+/// Converts to UTF-8 by the character set given by the server or in <meta>.
+pub fn decode(bytes: [u8], content_type: str) -> str {
+    let from: u64 = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
+    let cs = charset_of(lower(content_type))
+    if from == 0 && cs.is_empty() {
+        let head = std.text.from_utf8_lossy(bytes[0..std.num.min(bytes.len(), 2048)])
+        cs = charset_of(lower(head))
+    }
+    let turkish = cs == "iso-8859-9" || cs == "windows-1254" || cs == "latin5"
+    let latin = cs == "iso-8859-1" || cs == "windows-1252" || cs == "latin1" || cs == "iso-8859-15"
+    if from == 0 && (turkish || latin) {
+        let out: str = std.text.with_capacity(bytes.len() + bytes.len() / 8)
+        for i in 0..bytes.len() {
+            let b = bytes[i]
+            let c: u32 = if turkish { turkish_char(b) } else { w1252(b) }
+            std.text.push_scalar(mut out, c)
+        }
+        return out
+    }
+    std.text.from_utf8_lossy(bytes[from..])
+}
+
+fn turkish_char(b: u8) -> u32 {
+    match b {
+        0xd0 => 0x11e, 0xdd => 0x130, 0xde => 0x15e,
+        0xf0 => 0x11f, 0xfd => 0x131, 0xfe => 0x15f,
+        _ => w1252(b),
+    }
+}
+
+fn charset_of(s: str) -> str {
+    let at = s.find("charset=") catch { _ => return "" }
+    let i = at + 8
+    while i < s.len() && (s.byte(i) == '"' || s.byte(i) == '\'' || s.byte(i) == ' ') { i += 1 }
+    let a = i
+    while i < s.len() && (is_alpha(s.byte(i)) || is_digit(s.byte(i)) || s.byte(i) == '-' || s.byte(i) == '_') { i += 1 }
+    s[a..i].clone()
+}
+
+test "the Turkish byte set is decoded" {
+    assert decode([0xdd, 's', 't', 'a', 'n', 'b', 'u', 'l', ' ', 0xfe, 0xf0, 0xfd], "text/html; charset=ISO-8859-9") == "İstanbul şğı"
+}
+
+test "reading a number doesn't swallow its unit" {
+    let (v, n) = number("1.5em", 0)
+    assert v == 1.5 && n == 3
+    let (w, m) = number("-12px", 0)
+    assert w == -12.0 && m == 3
+}
+
+pub fn w1252(b: u8) -> u32 {
+    let c: u32 = std.text.windows_1252_char(b)
+    c
+}

@@ -1,0 +1,6 @@
+.blood/
+/crimson
+/crimson.yeni
+/build/
+*.pdb
+.claude/settings.local.json

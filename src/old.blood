@@ -1,0 +1,158 @@
+/// Servers that speak only TLS 1.2: the request is made with the system's OpenSSL library.
+/// Cookies, decompression, redirects and origin rules work the same in the layers above.
+namespace crimson.old
+
+pub shareable extern service Ssl {
+    fn get(@ptr host: [u8], hn: u64, port: u32, @ptr req: [u8], rn: u64, most: u64) -> u64 = "crimson_tls_get";
+    fn len(h: u64, part: u32) -> u64 = "crimson_tls_len";
+    fn copy(h: u64, part: u32, @ptr mut out: [u8], n: u64) = "crimson_tls_copy";
+    fn left(h: u64) -> u64 = "crimson_tls_left";
+    fn take(h: u64, @ptr mut out: [u8], n: u64) = "crimson_tls_take";
+    fn free(h: u64) = "crimson_tls_free";
+    fn known(@ptr host: [u8], n: u64, put: i32) -> i32 = "crimson_tls_known";
+}
+
+priv fn part(h: u64, k: u32) -> str needs { Ssl } {
+    let n = Ssl.len(h, k)
+    if n == 0 { return "" }
+    let v: Vec<u8> = Vec.filled(n, 0)
+    Ssl.copy(h, k, mut v, n)
+    // Headers should be ASCII; otherwise they are taken as Latin-1
+    crimson.text.decode(v, "text/plain; charset=windows-1252")
+}
+
+/// Was the handshake refused? The request hasn't been sent at that point; certificate errors aren't included.
+priv fn refused(e: http.ClientError) -> bool {
+    match e {
+        http.ClientError.Request { kind: http.RequestError.Tls { kind: http.TlsErrorKind.Handshake, .. }, .. } => true,
+        _ => false,
+    }
+}
+
+/// "https://site:444/a?b#c" -> (site, 444, "/a?b")
+priv fn split(url: str) -> Option<(str, u32, str)> {
+    if !url.starts_with("https://") { return .None }
+    let u = std.url.parse(url) catch { _ => return .None }
+    let whole = u.href()
+    let end = whole.find("#") catch { _ => whole.len() }
+    let cut = std.text.find_from(whole, "/", 8) catch { _ => return .None }
+    let host = "${whole[8..cut]}"
+    // User names and bracketed IPv6 don't go this way
+    if host.contains("@") || host.contains("[") { return .None }
+    let port: u32 = 443
+    let c = host.find(":") catch { _ => host.len() }
+    if c < host.len() {
+        port = (std.num.parse_u64(host[c + 1..]) catch { _ => return .None }).to_u32()
+        host = "${host[..c]}"
+    }
+    .Some((host, port, "${whole[cut..end]}"))
+}
+
+priv fn broken(q: http.ClientRequest, why: str) -> http.ClientError {
+    http.ClientError.Request { method: q.method, url: q.url.clone(), kind: http.RequestError.Transport { detail: why.clone() } }
+}
+
+/// Response headers: (status, name-value lines).
+priv fn head_of(text: str) -> (u16, Vec<(str, str)>) {
+    let out: Vec<(str, str)> = []
+    let status: u16 = 0
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if i == 0 {
+            if l.len() >= 12 { status = (std.num.parse_u64(l[9..12]) catch { _ => 0 }).to_u16() }
+            continue
+        }
+        let c = l.find(":") catch { _ => { continue } }
+        let k = crimson.text.lower(l[..c])
+        // The body arrives joined: length and chunking information no longer applies
+        if k == "transfer-encoding" || k == "content-length" || k == "connection" { continue }
+        out.push((k, "${l[c + 1..].trim()}"))
+    }
+    (status, out)
+}
+
+priv fn verb(m: http.Method) -> str { match m { .Post => "POST", .Put => "PUT", .Patch => "PATCH", .Delete => "DELETE", .Head => "HEAD", .Options => "OPTIONS", _ => "GET" } }
+
+priv fn send(q: http.ClientRequest, host: str, port: u32, path: str) -> u64 needs { Ssl } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("${verb(q.method)} $path HTTP/1.1\r\nHost: $host${if port == 443 { "" } else { ":$port" }}\r\nConnection: close\r\n")
+    for e in q.headers.entries() {
+        match crimson.text.lower(e.name) { "host" | "connection" | "content-length" | "transfer-encoding" => {}, _ => {
+            b.push_str(e.name)
+            b.push_str(": ")
+            b.push_bytes(e.value)
+            b.push_str("\r\n")
+        } }
+    }
+    let n = match q.body { .Empty => 0, .Bytes { data } => data.len(), .Text { data } => data.len(), .Json { data } => data.len() }
+    if n > 0 || q.method == http.Method.Post || q.method == http.Method.Put || q.method == http.Method.Patch { b.push_str("Content-Length: $n\r\n") }
+    if !q.headers.contains("content-type") { if q.body.default_content_type() is .Some(t) { b.push_str("Content-Type: $t\r\n") } }
+    b.push_str("\r\n")
+    match q.body { .Empty => {}, .Bytes { data } => b.push_bytes(data), .Text { data } => b.push_str(data), .Json { data } => b.push_str(data) }
+    let v = b.view_of()
+    Ssl.get(host, host.len(), port, v, v.len(), q.max_response_bytes)
+}
+
+priv fn open_old(cap: http.BodyMintCap, q: http.ClientRequest, host: str, port: u32, path: str) -> http.OpenedResponse needs { Ssl } fails { http.ClientError } {
+    let h = send(q, host, port, path)
+    if h == 0 { fail broken(q, "Out of memory") }
+    let bad = part(h, 2)
+    if !bad.is_empty() {
+        Ssl.free(h)
+        fail broken(q, bad)
+    }
+    let (status, rows) = head_of(part(h, 0))
+    let heads = http.ClientHeaders.new()
+    for r in rows { heads.append(r.0, r.1) catch { _ => {} } }
+    http.OpenedResponse.new(status, move heads, http.BodyHandle.mint(cap, (h & 0xffffffff).to_u32(), (h >> 32).to_u32()))
+}
+
+/// Switches to OpenSSL if the client below is refused in the handshake.
+pub layer Fallback: http.Client needs { http.Client, Ssl } {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let at = split(req.url)
+        if at is .Some(p) { if Ssl.known(p.0, p.0.len(), 0) == 1 { return open_old(cap, req, p.0, p.1, p.2)? } }
+        try { http.Client.open(req)? } catch {
+            e => {
+                let .Some(p) = at else { fail e }
+                if !refused(e) { fail e }
+                let _ = Ssl.known(p.0, p.0.len(), 1)
+                open_old(cap, req, p.0, p.1, p.2)?
+            }
+        }
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((lo, hi)) = http.BodyHandle.parts(cap, handle) else { return http.Client.read_body(mut handle, max_bytes)? }
+        let h = lo.to_u64() | (hi.to_u64() << 32)
+        let left = Ssl.left(h)
+        let n = std.num.min(left, max_bytes)
+        let data: Vec<u8> = Vec.filled(n, 0)
+        if n > 0 { Ssl.take(h, mut data, n) }
+        http.ClientBodyChunk { data: move data, done: n == left }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        if http.BodyHandle.parts(cap, handle) is .None {
+            http.Client.close_body(move handle)?
+            return
+        }
+        if http.BodyHandle.unpack(cap, move handle) is .Some((lo, hi)) { Ssl.free(lo.to_u64() | (hi.to_u64() << 32)) }
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+}
+
+test "TLS 1.2 fallback: address, response headers and telling refusals apart" {
+    if split("https://a.com:444/x/y?q=1#son") is .Some(p) { assert p.0 == "a.com" && p.1 == 444 && p.2 == "/x/y?q=1" } else { assert false }
+    if split("https://a.com") is .Some(p) { assert p.1 == 443 && p.2 == "/" } else { assert false }
+    assert split("http://a.com/") is .None && split("https://user:pass@a.com/") is .None
+    let (s, h) = head_of("HTTP/1.1 302 Found\r\nLocation: /b\r\nTransfer-Encoding: chunked\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\n")
+    assert s == 302 && h.len() == 3 && h[0].0 == "location" && h[2].1 == "b=2"
+    let hand = http.ClientError.Request { method: http.Method.Get, url: "", kind: http.RequestError.Tls { kind: http.TlsErrorKind.Handshake, detail: "" } }
+    let cert = http.ClientError.Request { method: http.Method.Get, url: "", kind: http.RequestError.Tls { kind: http.TlsErrorKind.BadCert, detail: "" } }
+    assert refused(hand) && !refused(cert)
+}
