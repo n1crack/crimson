@@ -175,4 +175,4 @@ HTTP, TLS 1.3, image and SVG decoding come from Blood's `http`, `image` and `svg
 
 ## License
 
-A license for Crimson itself has not been chosen yet.
+Crimson is released under the [MIT License](LICENSE). Third-party components keep their own licenses, listed above.
