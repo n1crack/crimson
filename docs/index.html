@@ -15,6 +15,7 @@
 <link rel="preload" href="fonts/BodoniModa.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/HankenGrotesk.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
+<script>if('IntersectionObserver' in window&&!matchMedia('(prefers-reduced-motion: reduce)').matches)document.documentElement.className='js'</script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -38,7 +39,7 @@
 <main id="main">
 <section class="hero">
   <div class="pitch">
-    <p class="tag"><span class="dot" aria-hidden="true"></span>Version 0.1 · experimental</p>
+    <p class="tag">Version 0.1 · experimental</p>
     <h1>A browser, <em>cut</em> from scratch.</h1>
     <p class="lead">Crimson is a desktop web browser with its own HTML, CSS, layout and paint engine. No Chromium, WebKit or Gecko inside.</p>
     <div class="act">
@@ -64,107 +65,104 @@
   </aside>
 </section>
 
-<figure class="shot">
-  <div class="glass"><img src="shot-ruby.png" width="1280" height="800" alt="The Crimson window, with a narrow tab rail on the left, showing the Wikipedia article about rubies"></div>
-  <figcaption>Wikipedia in Crimson 0.1. Crimson saved this picture itself, with one command.</figcaption>
+<figure class="shot rv">
+  <div class="stack">
+    <div class="glass back" aria-hidden="true"><img src="shot-start.png" width="1280" height="800" alt="" loading="lazy"></div>
+    <div class="glass"><img src="shot-ruby.png" width="1280" height="800" alt="The Crimson window, with a narrow tab rail on the left, showing the Wikipedia article about rubies"></div>
+  </div>
+  <figcaption>Wikipedia and the start page in Crimson 0.1. Crimson saved these pictures itself, one command each.</figcaption>
 </figure>
 
 <section class="sec" id="engine">
-  <header class="head">
-    <p class="eyebrow"><b>01</b> Engine</p>
-    <h2>From markup to pixels, our own code.</h2>
+  <header class="head big rv">
+    <p class="eyebrow">Engine</p>
+    <h2>From markup to pixels, <em>our own code.</em></h2>
     <p>Crimson is not a shell around another browser. Parsing, styling, layout and painting live in one repository, written in <a href="https://github.com/anomalyco/blood">Blood</a>.</p>
   </header>
 
-  <ol class="path" aria-label="From markup to pixels">
-    <li><span>Parse</span>HTML and CSS parsers</li>
-    <li><span>Style</span>The CSS cascade</li>
-    <li><span>Layout</span>Flex, grid and tables</li>
-    <li><span>Paint</span>Text, images, selection, forms</li>
+  <ol class="path rv" aria-label="From markup to pixels">
+    <li><b>Parse</b>HTML and CSS parsers</li>
+    <li><b>Style</b>The CSS cascade</li>
+    <li><b>Layout</b>Flex, grid and tables</li>
+    <li><b>Paint</b>Text, images, selection and forms</li>
   </ol>
+  <p class="credit rv">Not everything is ours: JavaScript runs on <a href="https://github.com/quickjs-ng/quickjs">QuickJS-ng</a>, glyphs are drawn by FreeType, and HTTP, TLS 1.3 and image decoding come from Blood’s packages.</p>
 
-  <div class="bento">
-    <article class="tile wide">
-      <div class="words">
-        <h3>A debug panel on F12</h3>
-        <p>Network requests, console, element inspector and performance timings, inside the browser window.</p>
-      </div>
-      <img src="shot-debug.png" width="1280" height="800" loading="lazy" alt="Crimson with its debug panel open, listing the network requests of a Wikipedia page with status, type, size, time and a timeline">
-    </article>
-    <article class="tile">
+  <div class="panel rv">
+    <div class="words">
+      <h3>A debug panel on F12</h3>
+      <p>Network requests, console, element inspector and performance timings, inside the browser window.</p>
+    </div>
+    <div class="glass"><img src="shot-debug.png" width="1280" height="800" loading="lazy" alt="Crimson with its debug panel open, listing the network requests of a Wikipedia page with status, type, size, time and a timeline"></div>
+  </div>
+
+  <div class="trio rv">
+    <div>
       <h3>Headless</h3>
       <p>Save any page as a PNG without opening a window.</p>
-      <pre tabindex="0"><code><i>$</i> ./crimson --png out.png \
-    https://example.com 1280 800</code></pre>
-    </article>
-    <article class="tile">
+      <pre tabindex="0"><code><i>$</i> ./crimson --png out.png https://example.com 1280 800</code></pre>
+    </div>
+    <div>
       <h3>Frugal</h3>
       <p>Images are decoded only near the visible area, close to their on-screen size, and released when you scroll away.</p>
-    </article>
-    <article class="tile">
-      <h3>JavaScript</h3>
-      <p>Page scripts run on <a href="https://github.com/quickjs-ng/quickjs">QuickJS-ng</a>, each page in a process of its own.</p>
-    </article>
+    </div>
   </div>
 </section>
 
-<section class="sec" id="sandbox">
-  <header class="head">
-    <p class="eyebrow"><b>02</b> Sandbox</p>
-    <h2>Page scripts run in a locked process.</h2>
-    <p>Each page’s JavaScript gets its own process. It is locked with seccomp before it reads anything from the page, and it can talk to the browser over a single socket.</p>
-  </header>
+<section class="band" id="sandbox">
+  <div class="sec">
+    <header class="head rv">
+      <p class="eyebrow">Sandbox</p>
+      <h2>Page scripts live behind glass.</h2>
+      <p>Each page’s JavaScript gets its own process. It is locked with seccomp before it reads anything from the page, and it can talk to the browser over a single socket.</p>
+    </header>
 
-  <div class="room">
-    <div class="proc">
-      <p class="label">Browser process</p>
-      <ul>
-        <li>Network</li>
-        <li>Files</li>
-        <li>Window</li>
-      </ul>
+    <div class="vault rv">
+      <div class="host">
+        <p class="label">Browser process</p>
+        <ul>
+          <li>Network</li>
+          <li>Files</li>
+          <li>Window</li>
+        </ul>
+      </div>
+      <div class="link" aria-hidden="true"><span>one socket</span><i></i></div>
+      <div class="cell">
+        <p class="label">Script process · one per page</p>
+        <p class="what">Page scripts</p>
+        <ul>
+          <li>Can’t open files</li>
+          <li>Can’t reach the network</li>
+          <li>Can’t start programs</li>
+        </ul>
+      </div>
     </div>
-    <div class="wire" aria-hidden="true"><span>one socket</span></div>
-    <div class="proc locked">
-      <p class="label">Script process, one per page</p>
-      <ul>
-        <li>Can’t open files</li>
-        <li>Can’t reach the network</li>
-        <li>Can’t start programs</li>
-      </ul>
-    </div>
-  </div>
 
-  <div class="notes">
-    <div>
-      <h3>A bad script takes down only itself</h3>
-      <p>If it crashes, hangs or runs out of memory, its process is killed. The browser and other pages carry on.</p>
+    <div class="notes rv">
+      <div>
+        <h3>A bad script takes down only itself</h3>
+        <p>If it crashes, hangs or runs out of memory, its process is killed. The browser and other pages carry on.</p>
+      </div>
+      <div>
+        <h3>No unprotected fallback</h3>
+        <p>If the sandbox can’t be set up, scripts don’t run. A forbidden system call ends the process.</p>
+      </div>
+      <div>
+        <h3>Cookies stay in memory</h3>
+        <p>They are gone when the browser closes.</p>
+      </div>
     </div>
-    <div>
-      <h3>No unprotected fallback</h3>
-      <p>If the sandbox can’t be set up, scripts don’t run. A forbidden system call ends the process.</p>
-    </div>
-    <div>
-      <h3>Cookies stay in memory</h3>
-      <p>They are gone when the browser closes.</p>
-    </div>
-  </div>
 
-  <div class="caveat">
-    <h3>Not sandboxed yet</h3>
-    <p>HTML, CSS, layout and image decoding, web fonts (FreeType), video (OpenH264) and the OpenSSL fallback run outside the sandbox. Blood’s own TLS and cryptography code is unaudited, and Crimson has had no independent security audit.</p>
+    <div class="caveat rv">
+      <h3>Not behind glass yet</h3>
+      <p>HTML, CSS, layout and image decoding, web fonts (FreeType), video (OpenH264) and the OpenSSL fallback run outside the sandbox. Blood’s own TLS and cryptography code is unaudited, and Crimson has had no independent security audit.</p>
+    </div>
   </div>
 </section>
 
 <section class="sec" id="agents">
   <div class="split">
-    <header class="head">
-      <p class="eyebrow"><b>03</b> Agents</p>
-      <h2>Hand it to an agent, and watch.</h2>
-      <p>Crimson speaks the <a href="https://modelcontextprotocol.io">Model Context Protocol</a> over stdin and stdout. While an agent works, the page gets a purple outline, its cursor shows what it is doing, and the address field offers a pause button.</p>
-      <p>Agents can’t type into password fields or open local files.</p>
-    </header>
-    <div class="term">
+    <div class="term rv">
       <div class="termbar"><span>Add it to Claude Code</span><button type="button" class="copy" data-copy="claude mcp add crimson -- /path/to/crimson --mcp">Copy</button></div>
       <pre tabindex="0"><code><i>$</i> claude mcp add crimson \
     -- /path/to/crimson --mcp</code></pre>
@@ -177,51 +175,58 @@
         <div><dt><code>screenshot</code></dt><dd>A PNG of the window</dd></div>
       </dl>
     </div>
+    <header class="head rv">
+      <p class="eyebrow">Agents</p>
+      <h2>Hand it to an agent, and watch.</h2>
+      <p>Crimson speaks the <a href="https://modelcontextprotocol.io">Model Context Protocol</a> over stdin and stdout. While an agent works, the page gets a purple outline, its cursor shows what it is doing, and the address field offers a pause button.</p>
+      <p>Agents can’t type into password fields or open local files.</p>
+    </header>
   </div>
 </section>
 
 <section class="sec" id="limits">
-  <svg class="plot" viewBox="-112 -142 224 284" aria-hidden="true" fill="none">
-    <path d="M52 -130 L100 -82 L100 82 L52 130 L-52 130 L-100 82 L-100 -82 L-52 -130Z M40 -110 L80 -70 L80 70 L40 110 L-40 110 L-80 70 L-80 -70 L-40 -110Z M29 -90 L60 -59 L60 59 L29 90 L-29 90 L-60 59 L-60 -59 L-29 -90Z M14 -64 L34 -44 L34 44 L14 64 L-14 64 L-34 44 L-34 -44 L-14 -64Z M52 -130 L14 -64 M100 -82 L34 -44 M100 82 L34 44 M52 130 L14 64 M-52 130 L-14 64 M-100 82 L-34 44 M-100 -82 L-34 -44 M-52 -130 L-14 -64" stroke="currentColor" stroke-width=".6" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
-    <g class="marks"><path d="M-52 -74l7 7m0 -7l-7 7M38 12l7 7m0 -7l-7 7M-18 88l7 7m0 -7l-7 7M61 -96l7 7m0 -7l-7 7M-76 30l7 7m0 -7l-7 7"/><circle cx="14" cy="-38" r="3.2"/><circle cx="-30" cy="18" r="3.2"/></g>
-  </svg>
-  <header class="head">
-    <p class="eyebrow"><b>04</b> Inclusions</p>
-    <h2>Every stone has flaws. Here are ours.</h2>
+  <header class="head big rv">
+    <p class="eyebrow">Inclusions</p>
+    <h2>Every stone has flaws. <em>Here are ours.</em></h2>
     <p>Crimson is early, experimental software. Many sites work, some don’t. Don’t use it for banking, passwords or personal accounts.</p>
   </header>
-  <div class="ledger">
-    <div class="col">
-      <h3>Missing today</h3>
-      <dl>
-        <div><dt>JavaScript</dt><dd>No Canvas, Workers, IndexedDB, working WebSockets, synchronous XHR or drag-and-drop events</dd></div>
-        <div><dt>CSS</dt><dd>No keyframe animations, blur or drop-shadow filters, clip-path or radial gradients</dd></div>
-        <div><dt>Video</dt><dd>MP4/H.264 only, without sound</dd></div>
-        <div><dt>Browser</dt><dd>No bookmarks, history page, downloads or file uploads</dd></div>
-        <div><dt>Systems</dt><dd>No Windows or macOS</dd></div>
-      </dl>
-    </div>
-    <div class="col">
-      <h3>Next</h3>
-      <ol>
-        <li>Puppeteer and Playwright, through the Chrome DevTools Protocol</li>
-        <li>Selenium, through WebDriver</li>
-        <li>Record a page session and replay it exactly</li>
-        <li>More of the browser inside the sandbox, starting with fonts and video</li>
-        <li>Windows and macOS</li>
-      </ol>
-    </div>
+  <div class="report rv">
+    <svg class="plot" viewBox="-128 -150 256 300" aria-hidden="true" fill="none">
+      <ellipse rx="100" ry="126" class="rim"/>
+      <path d="M56 0 L39.6 -49.9 L0 -70.6 L-39.6 -49.9 L-56 0 L-39.6 49.9 L0 70.6 L39.6 49.9Z M56 0 L70.2 -36.6 L39.6 -49.9 M100 0 L70.2 -36.6 L70.7 -89.1 M70.2 -36.6 L92.4 -48.2 M39.6 -49.9 L29.1 -88.5 L0 -70.6 M70.7 -89.1 L29.1 -88.5 L0 -126 M29.1 -88.5 L38.3 -116.4 M0 -70.6 L-29.1 -88.5 L-39.6 -49.9 M0 -126 L-29.1 -88.5 L-70.7 -89.1 M-29.1 -88.5 L-38.3 -116.4 M-39.6 -49.9 L-70.2 -36.6 L-56 0 M-70.7 -89.1 L-70.2 -36.6 L-100 0 M-70.2 -36.6 L-92.4 -48.2 M-56 0 L-70.2 36.6 L-39.6 49.9 M-100 0 L-70.2 36.6 L-70.7 89.1 M-70.2 36.6 L-92.4 48.2 M-39.6 49.9 L-29.1 88.5 L0 70.6 M-70.7 89.1 L-29.1 88.5 L0 126 M-29.1 88.5 L-38.3 116.4 M0 70.6 L29.1 88.5 L39.6 49.9 M0 126 L29.1 88.5 L70.7 89.1 M29.1 88.5 L38.3 116.4 M39.6 49.9 L70.2 36.6 L56 0 M70.7 89.1 L70.2 36.6 L100 0 M70.2 36.6 L92.4 48.2" stroke="currentColor" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+      <g class="marks">
+        <path d="M-20 -30l8 8m0 -8l-8 8"/><circle cx="34" cy="14" r="4"/><path d="M-58 44l8 8m0 -8l-8 8"/><circle cx="18" cy="-94" r="4"/><path d="M60 -62l8 8m0 -8l-8 8"/>
+      </g>
+      <g class="keys"><text x="-4" y="-22">1</text><text x="44" y="19">2</text><text x="-42" y="52">3</text><text x="28" y="-89">4</text><text x="76" y="-54">5</text></g>
+    </svg>
+    <ol class="flaws">
+      <li><b>JavaScript</b>No Canvas, Workers, IndexedDB, working WebSockets, synchronous XHR or drag-and-drop events</li>
+      <li><b>CSS</b>No keyframe animations, blur or drop-shadow filters, clip-path or radial gradients</li>
+      <li><b>Video</b>MP4/H.264 only, without sound</li>
+      <li><b>Browser</b>No bookmarks, history page, downloads or file uploads</li>
+      <li><b>Systems</b>No Windows or macOS</li>
+    </ol>
+  </div>
+  <div class="next rv">
+    <h3>Next cuts</h3>
+    <ol>
+      <li>Puppeteer and Playwright, through the Chrome DevTools Protocol</li>
+      <li>Selenium, through WebDriver</li>
+      <li>Record a page session and replay it exactly</li>
+      <li>More of the browser inside the sandbox, starting with fonts and video</li>
+      <li>Windows and macOS</li>
+    </ol>
   </div>
 </section>
 
 <section class="sec" id="get">
-  <header class="head">
-    <p class="eyebrow"><b>05</b> Get it</p>
+  <header class="head big rv">
+    <p class="eyebrow">Get it</p>
     <h2>Run it on Linux.</h2>
     <p>Crimson needs Linux x86-64 with X11, plus libX11, libXcursor and libfreetype. WSL2 works.</p>
   </header>
-  <div class="ways">
-    <article class="term">
+  <div class="term ways rv">
+    <article>
       <div class="termbar"><span>Prebuilt archive</span><button type="button" class="copy" data-copy="tar xzf crimson-0.1.0-linux-x86_64.tar.gz
 cd crimson-0.1.0-linux-x86_64
 ./crimson">Copy</button></div>
@@ -231,7 +236,7 @@ cd crimson-0.1.0-linux-x86_64
       <p class="hint">Needs glibc 2.38 or newer, for example Ubuntu 24.04.</p>
       <a class="btn" href="https://github.com/n1crack/crimson/releases">Open the releases page</a>
     </article>
-    <article class="term">
+    <article>
       <div class="termbar"><span>Build from source</span><button type="button" class="copy" data-copy="git clone https://github.com/n1crack/crimson.git
 cd crimson
 blood build crimson.main -o ./crimson
@@ -255,6 +260,10 @@ blood build crimson.main -o ./crimson
 </footer>
 <script src="ruby.js" defer></script>
 <script>
+if (document.documentElement.className === 'js') {
+  const seen = new IntersectionObserver(all => { for (const e of all) if (e.isIntersecting) { e.target.classList.add('in'); seen.unobserve(e.target) } }, { rootMargin: '0px 0px -8% 0px' })
+  for (const e of document.querySelectorAll('.rv')) seen.observe(e)
+}
 for (const b of document.querySelectorAll('.copy')) {
   if (!navigator.clipboard) { b.hidden = true; continue }
   b.addEventListener('click', () => navigator.clipboard.writeText(b.dataset.copy).then(() => {
