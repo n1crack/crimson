@@ -9,12 +9,39 @@
 #include "quickjs.h"
 #include "crimson_js.h"
 
-/* Number of layout values per node (same as dom.js and page.blood) */
+/* Number of layout values per node (same as dom/core.js and page.blood) */
 #define STRIDE 24
 #pragma clang diagnostic ignored "-Wc23-extensions"
+/* The DOM layer: one script, `(window=>{` ... `})(globalThis)`, joined from native/dom at build time */
 static const char dom_js[] = {
-#embed "dom.js"
-    , 0
+    '(', 'w', 'i', 'n', 'd', 'o', 'w', '=', '>', '{', '\n',
+#embed "dom/core.js"
+    ,
+#embed "dom/events.js"
+    ,
+#embed "dom/tree.js"
+    ,
+#embed "dom/selectors.js"
+    ,
+#embed "dom/elements.js"
+    ,
+#embed "dom/html.js"
+    ,
+#embed "dom/document.js"
+    ,
+#embed "dom/timers.js"
+    ,
+#embed "dom/network.js"
+    ,
+#embed "dom/transfer.js"
+    ,
+#embed "dom/xpath.js"
+    ,
+#embed "dom/window.js"
+    ,
+#embed "dom/bridge.js"
+    ,
+    '}', ')', '(', 'g', 'l', 'o', 'b', 'a', 'l', 'T', 'h', 'i', 's', ')', 0
 };
 static const char inspect_js[] = {
 #embed "inspect.js"
@@ -114,7 +141,7 @@ static JSValue js_rect(JSContext *c, JSValueConst t, int n, JSValueConst *a) {
     size_t at = (size_t)i * STRIDE + k;
     return JS_NewFloat64(c, k < STRIDE && at < d->rects_n ? d->rects[at] : 0);
 }
-/* Small jobs dom.js calls most often. Field names are the same as in dom.js: _p parent, _k children, _i index, _a attributes */
+/* Small jobs the DOM layer calls most often. Field names are the same as there: _p parent, _k children, _i index, _a attributes */
 static JSAtom A_p, A_k, A_i, A_a;
 /* hide(o, k, v): a hidden (non-enumerable) field */
 static JSValue js_hide(JSContext *c, JSValueConst t, int n, JSValueConst *a) {

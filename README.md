@@ -189,7 +189,7 @@ blood lint
 | `src/agent.blood` | MCP server |
 | `src/cdp.blood` | Chrome DevTools Protocol server |
 | `src/markdown.blood` | Pages as Markdown |
-| `native/dom.js` | The DOM and web APIs that page scripts see |
+| `native/dom/*.js` | The DOM and web APIs that page scripts see |
 | `native/inspect.js` | Evaluation and object handles for automation |
 | `native/crimson_box.c`, `crimson_js.c` | Script sandbox and engine bindings |
 

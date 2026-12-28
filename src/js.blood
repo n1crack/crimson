@@ -1,4 +1,4 @@
-/// The JavaScript engine (QuickJS): each one is a separate process without files or network (native/crimson_box.c). The DOM layer is in native/dom.js.
+/// The JavaScript engine (QuickJS): each one is a separate process without files or network (native/crimson_box.c). The DOM layer is in native/dom.
 namespace crimson.js
 
 pub extern service Engine {
