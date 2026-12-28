@@ -90,7 +90,7 @@ void main(){
   const sizeAt = at('size'), turnAt = at('turn'), aaAt = at('aa')
 
   const MAX = 960, still = matchMedia('(prefers-reduced-motion: reduce)')
-  let px = 0, py = 0, sx = 0, sy = 0, visible = true, queued = false, slow = 0, last = 0, samples = 2, scale = Math.min(devicePixelRatio || 1, 2)
+  let px = 0, py = 0, sx = 0, sy = 0, visible = true, queued = false, slow = 0, last = 0, samples = 4, scale = Math.min(devicePixelRatio || 1, 2)
   const resize = () => {
     const k = Math.min(scale, (MAX) / Math.max(canvas.clientWidth, canvas.clientHeight, 1))
     const w = Math.max(1, Math.round(canvas.clientWidth * k)), h = Math.max(1, Math.round(canvas.clientHeight * k))
@@ -111,7 +111,7 @@ void main(){
     canvas.parentElement.classList.add('live')
     // On a slow graphics card, first fewer samples, then fewer pixels
     const took = last ? now - last : 0
-    if (took > (samples > 1 ? 21 : 30) && took < 400 && ++slow > 12) { slow = 0; if (samples > 1) samples = 1; else scale = Math.max(0.6, scale * 0.8) }
+    if (took > (samples > 1 ? 21 : 30) && took < 400 && ++slow > 12) { slow = 0; if (samples > 1) samples /= 2; else scale = Math.max(0.6, scale * 0.8) }
     last = now
     if (!still.matches) next()
   }
