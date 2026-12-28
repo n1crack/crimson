@@ -817,14 +817,13 @@ priv fn App.paint_top(a: App, mut c: crimson.paint.Canvas, mut f: crimson.font.F
         }
     }
     if !a.own { return }
-    // Window buttons: three nodes strung on a line as in the rail; close turns red under the pointer
+    // Window buttons: plain signs that get a ground only under the pointer; close turns red
     let hit = if calm { 9 } else { p.knob_at(a.mx, a.my) }
-    c.rect(p.knob(0), mid - 1.0, p.knob(2) - p.knob(0), 2.0, k.split)
     for i in 0..3 {
         let m = p.knob(i)
         let red = hit == i && i == 2
-        c.round(m - 14.0, mid - 14.0, 28.0, 28.0, 14.0, if red { 0xffe5484d } else if hit == i { k.over } else { k.field })
-        let ink = if red { 0xffffffff } else { k.ink }
+        if hit == i { c.round(m - 17.0, mid - 16.0, 34.0, 32.0, 9.0, if red { 0xffe5484d } else { k.over }) }
+        let ink = if red { 0xffffffff } else if hit == i { k.strong } else { k.soft }
         if i == 0 { c.rect(m - 5.0, mid, 10.0, 1.0, ink) } else if i == 1 { c.ring(m - 5.0, mid - 5.0, 10.0, 10.0, 2.6, 1.2, ink) } else {
             c.line(m - 4.3, mid - 4.3, m + 4.3, mid + 4.3, 1.3, ink)
             c.line(m - 4.3, mid + 4.3, m + 4.3, mid - 4.3, 1.3, ink)
@@ -864,12 +863,12 @@ priv fn App.paint_card(a: App, mut c: crimson.paint.Canvas) {
     c.rect(x1 - 1.0, y0 + r, 1.0, y1 - y0 - 2.0 * r, k.line)
 }
 
-/// Tab rail: tab nodes strung along the line, the "+" node and the buttons at the bottom.
+/// Tab rail: tab badges, the "+" button and the buttons at the bottom.
 priv fn App.paint_rail(a: App, mut c: crimson.paint.Canvas, mut f: crimson.font.Fonts) needs { crimson.font.Native } {
     let k = a.look
     let p = a.plan()
     let n = a.tabs.len()
-    let vx = crimson.shell.VEIN
+    let vx = crimson.shell.SPINE
     c.rect(0.0, TOP, p.rail, p.low - TOP, k.ground)
     let (top, _) = p.list()
     let over: u64 = 999
@@ -879,7 +878,6 @@ priv fn App.paint_rail(a: App, mut c: crimson.paint.Canvas, mut f: crimson.font.
         shut = q.1
     } }
     let (py, ph) = a.tab_box(n)
-    let (fy, fh) = a.tab_box(0)
     let (l, r) = (top.to_i32(), p.rail.to_i32())
     // Backgrounds: in the wide rail the active tab rises to the surface; the one under the pointer gets slightly darker
     c.set_clip(0, l, r, py.round().to_i32())
@@ -889,10 +887,6 @@ priv fn App.paint_rail(a: App, mut c: crimson.paint.Canvas, mut f: crimson.font.
         if (!on && i != over) || h < 14.0 || y + h <= top || y >= py { continue }
         if p.wide { c.round(6.0, y + 2.0, p.rail - 12.0, h - 4.0, 9.0, if on { k.bar } else { k.over }) } else if !on { c.round(vx - 18.0, y + 2.0, 36.0, h - 4.0, 11.0, k.over) }
     }
-    // Crimson: from the first tab to the "+" node
-    c.set_clip(0, l, r, (py + ph).round().to_i32())
-    let from = std.num.max(fy + fh / 2.0, top)
-    c.rect(vx - 1.0, from, 2.0, py + ph / 2.0 - from, k.split)
     c.set_clip(0, l, r, py.round().to_i32())
     for i in 0..n {
         let (y, h) = a.tab_box(i)
@@ -906,10 +900,9 @@ priv fn App.paint_rail(a: App, mut c: crimson.paint.Canvas, mut f: crimson.font.
         let back = if p.wide && on { k.bar } else if i == over && !on { k.over } else { k.ground }
         let bend = s * 0.32
         if on {
-            // Active node: an accent ring and a branch reaching to the page card
+            // Active tab: an accent ring
             c.round(vx - s / 2.0 - 4.0, cy - s / 2.0 - 4.0, s + 8.0, s + 8.0, bend + 4.0, back)
             c.ring(vx - s / 2.0 - 4.0, cy - s / 2.0 - 4.0, s + 8.0, s + 8.0, bend + 4.0, 2.0, k.accent)
-            if !p.wide { c.rect(vx + s / 2.0 + 4.0, cy - 1.0, p.rail - vx - s / 2.0 - 4.0, 2.0, k.accent) }
         }
         c.round(vx - s / 2.0, cy - s / 2.0, s, s, bend, back)
         // The badge of a loading tab dims and an accent line wraps around it
@@ -950,14 +943,14 @@ priv fn App.paint_rail(a: App, mut c: crimson.paint.Canvas, mut f: crimson.font.
             c.line(cx - 2.8, ky + 2.8, cx + 2.8, ky - 2.8, 1.4, ink)
         }
     }
-    // "+" node: the end of the line
+    // "+": opens a tab
     c.set_clip(0, l, r, (py + ph).round().to_i32())
     let cy = (py + ph / 2.0).round()
     if p.wide && over == n { c.round(6.0, py + 2.0, p.rail - 12.0, ph - 4.0, 9.0, k.over) }
-    c.round(vx - 13.0, cy - 13.0, 26.0, 26.0, 13.0, if over == n { k.over } else { k.ground })
-    c.ring(vx - 13.0, cy - 13.0, 26.0, 26.0, 13.0, 1.5, k.split)
-    c.line(vx - 5.0, cy, vx + 5.0, cy, 1.6, k.ink)
-    c.line(vx, cy - 5.0, vx, cy + 5.0, 1.6, k.ink)
+    if !p.wide && over == n { c.round(vx - 16.0, cy - 15.0, 32.0, 30.0, 9.0, k.over) }
+    let sign = if over == n { k.strong } else { k.soft }
+    c.line(vx - 5.5, cy, vx + 5.5, cy, 1.5, sign)
+    c.line(vx, cy - 5.5, vx, cy + 5.5, 1.5, sign)
     if p.wide { let _ = f.draw(mut c, 44.0, cy + 4.5, crimson.font.UI, 13.0, 0.0, k.soft, "New tab") }
     c.reset_clip()
     a.button(mut c, 7, .Rail, true, false)
